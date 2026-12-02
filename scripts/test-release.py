@@ -37,8 +37,11 @@ class ReleaseTests(unittest.TestCase):
         self.run_command("git", "config", "user.email", "release-test@example.invalid")
 
     def run_command(self, *args, check=True):
-        return subprocess.run(args, cwd=self.root, env=self.env, check=check,
-                              text=True, capture_output=True)
+        result = subprocess.run(args, cwd=self.root, env=self.env,
+                                text=True, capture_output=True)
+        if check and result.returncode:
+            self.fail(f"{args!r} exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
+        return result
 
     def commit(self, message):
         self.run_command("git", "commit", "--quiet", "--allow-empty", "-m", message)
