@@ -75,6 +75,7 @@ fn run(root: &Path, provider: Option<&Provider>, args: &[&str]) -> Output {
         .args(args)
         .env_remove("OPENAI_API_KEY")
         .env_remove("L10N_API_KEY")
+        .env_remove("L10N_STRUCTURED_OUTPUT")
         .env_remove("GITHUB_OUTPUT")
         .env("STRUO_CACHE_PROVIDER", "local");
     if let Some(provider) = provider {
@@ -151,6 +152,116 @@ fn translates_preserving_structure_and_only_requests_changed_units() {
     assert_eq!(provider.count(), count + 1);
     let last = provider.requests.lock().unwrap().last().unwrap().clone();
     assert_eq!(last["messages"][1]["content"], "[\"Hello world {name}\"]");
+}
+
+#[test]
+fn structured_output_constrains_missing_batches_without_invalidating_memory() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 0\n---\n",
+    );
+    write(root.path(), "source.json", "[\"Hello\"]");
+    let fail = Arc::new(AtomicBool::new(false));
+    let failed = fail.clone();
+    let provider = Provider::new(move |units, index| {
+        if failed.load(Ordering::Relaxed) {
+            vec![] // Even a schema-enabled provider can violate its contract.
+        } else {
+            german(units, index)
+        }
+    });
+    let translate = |structured: &str, credential: bool| {
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .arg("-C")
+            .arg(root.path())
+            .arg("translate")
+            .env("L10N_API_URL", &provider.url)
+            .env("L10N_STRUCTURED_OUTPUT", structured)
+            .env(
+                "L10N_API_KEY",
+                if credential {
+                    "test-not-a-real-secret"
+                } else {
+                    ""
+                },
+            )
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GITHUB_OUTPUT")
+            .output()
+            .unwrap()
+    };
+    success(translate("false", true));
+    let mut values = vec!["Hello".to_owned()];
+    let mut expected = vec!["Hallo".to_owned()];
+    for index in 0..42 {
+        values.push(format!("Welcome {index}"));
+        expected.push(format!("Willkommen {index}"));
+    }
+    write(
+        root.path(),
+        "source.json",
+        &serde_json::to_string(&values).unwrap(),
+    );
+    let structured = success(translate("true", true));
+    assert_eq!(structured["translated_units"], 42);
+    assert_eq!(structured["cached_units"], 1);
+    let before = fs::read(root.path().join("de.json")).unwrap();
+    let lock = fs::read(root.path().join(".10n/source.json/de.lock")).unwrap();
+    values.push("Welcome final".into());
+    expected.push("Willkommen final".into());
+    write(
+        root.path(),
+        "source.json",
+        &serde_json::to_string(&values).unwrap(),
+    );
+    fail.store(true, Ordering::Relaxed);
+    let invalid = translate("true", true);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("expected 1, received 0"));
+    assert_eq!(fs::read(root.path().join("de.json")).unwrap(), before);
+    assert_eq!(
+        fs::read(root.path().join(".10n/source.json/de.lock")).unwrap(),
+        lock
+    );
+    fail.store(false, Ordering::Relaxed);
+    let plain = success(translate("false", true));
+    assert_eq!(plain["translated_units"], 1);
+    assert_eq!(plain["cached_units"], 43);
+    let output: Vec<String> =
+        serde_json::from_slice(&fs::read(root.path().join("de.json")).unwrap()).unwrap();
+    assert_eq!(output, expected);
+    let noop = success(translate("true", false));
+    assert_eq!(noop["changed"], json!([]));
+    assert_eq!(noop["skipped"], 1);
+    let invalid = translate("yes", true);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("L10N_STRUCTURED_OUTPUT must be true or false"));
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests.first().unwrap().get("response_format").is_none());
+    assert!(requests.last().unwrap().get("response_format").is_none());
+    let structured = requests
+        .iter()
+        .filter(|request| request.get("response_format").is_some())
+        .collect::<Vec<_>>();
+    assert!(!structured.is_empty());
+    for request in structured {
+        let input: Vec<String> =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let count = input.len();
+        assert_eq!(
+            request["response_format"],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "translation_units", "strict": true,
+                    "schema": {"type": "array", "items": {"type": "string"}, "minItems": count, "maxItems": count},
+                },
+            })
+        );
+    }
 }
 
 #[test]

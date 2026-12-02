@@ -8,6 +8,7 @@ pub struct Provider {
     pub endpoint: String,
     client: Client,
     timeout: Duration,
+    structured_output: bool,
 }
 
 impl Provider {
@@ -33,9 +34,14 @@ impl Provider {
             .context("L10N_REQUEST_TIMEOUT_SECONDS must be a positive integer")?;
         ensure!(seconds > 0, "L10N_REQUEST_TIMEOUT_SECONDS must be positive");
         let timeout = Duration::from_secs(u64::from(seconds));
+        let structured_output = std::env::var("L10N_STRUCTURED_OUTPUT")
+            .unwrap_or_else(|_| "false".into())
+            .parse::<bool>()
+            .context("L10N_STRUCTURED_OUTPUT must be true or false")?;
         Ok(Self {
             endpoint,
             timeout,
+            structured_output,
             client: Client::builder()
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
@@ -64,13 +70,29 @@ impl Provider {
         if let Some(error) = feedback {
             messages.push(json!({"role":"user","content":format!("The previous candidate failed validation: {error}. Correct the translation and return the complete JSON array.")}));
         }
+        let mut payload = json!({"model":item.model,"messages":messages});
+        if self.structured_output {
+            payload["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "translation_units",
+                    "strict": true,
+                    "schema": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": units.len(),
+                        "maxItems": units.len(),
+                    },
+                },
+            });
+        }
         let mut response = None;
         for attempt in 0..3 {
             let current = self
                 .client
                 .post(format!("{}/chat/completions", self.endpoint))
                 .bearer_auth(&token)
-                .json(&json!({"model":item.model,"messages":messages}))
+                .json(&payload)
                 .send()
                 .with_context(|| {
                     format!(

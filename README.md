@@ -35,6 +35,8 @@ l10n translate
 
 Completion requests have a ten-minute deadline. Set `L10N_REQUEST_TIMEOUT_SECONDS` to a positive integer to override it, including in your workflow's `env`.
 
+For providers that support strict JSON-schema array responses, set `L10N_STRUCTURED_OUTPUT=true` to require exactly one result per input unit. This is opt-in; existing translation memory remains reusable and l10n still validates the response.
+
 Commit the translations and `.10n/` locks. l10n skips unchanged inputs and protects manual translation edits. Ignore `.l10n/` in Git; it holds the local cache and run report.
 
 ## 🤖 GitHub Actions
