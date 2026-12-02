@@ -14,6 +14,7 @@ enum Content {
     Po {
         catalog: Box<rspolib::POFile>,
         missing: Vec<usize>,
+        reuse_header: bool,
     },
     Whole,
 }
@@ -88,7 +89,9 @@ impl Document {
                         }
                         Event::End(TagEnd::Link) => autolink = false,
                         Event::Text(_)
-                            if !code && !autolink && !body[range.clone()].trim().is_empty() =>
+                            if !code
+                                && !autolink
+                                && body[range.clone()].chars().any(char::is_alphanumeric) =>
                         {
                             ranges.push(range.start + offset..range.end + offset)
                         }
@@ -127,7 +130,27 @@ impl Document {
                     ranges,
                 }
             }
-            ext if custom_validation || matches!(ext, "po" | "pot" | "xml") => {
+            "po" | "pot" => {
+                let catalog = rspolib::pofile(source)?;
+                let missing = catalog
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| !entry.obsolete && !entry.msgid.is_empty())
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                units = po_units(&catalog, &missing);
+                // Even an empty catalog needs its target-language header translated.
+                if units.is_empty() {
+                    units.push(po_string(&catalog));
+                }
+                Content::Po {
+                    catalog: Box::new(catalog),
+                    missing,
+                    reuse_header: false,
+                }
+            }
+            ext if custom_validation || ext == "xml" => {
                 units.push(source.into());
                 Content::Whole
             }
@@ -139,6 +162,16 @@ impl Document {
             format,
             original: source.into(),
         })
+    }
+
+    pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {
+        let source = &self.units[index];
+        if matches!(self.content, Content::Po { .. }) {
+            validate_po(source, output)
+        } else {
+            validate_tokens(source, output)
+        }
+        .with_context(|| format!("invalid translation unit {}", index + 1))
     }
 
     pub fn reuse_po(&mut self, output: &str, stored: &BTreeMap<String, String>) -> Result<()> {
@@ -177,19 +210,12 @@ impl Document {
             }
         }
         catalog.metadata = previous.metadata;
-        let mut subset = catalog.clone();
-        subset.entries = missing
-            .iter()
-            .map(|i| catalog.entries[*i].clone())
-            .collect();
-        self.units = if missing.is_empty() {
-            vec![]
-        } else {
-            vec![subset.to_string()]
-        };
+        catalog.metadata_is_fuzzy = previous.metadata_is_fuzzy;
+        self.units = po_units(&catalog, &missing);
         self.content = Content::Po {
             catalog: Box::new(catalog),
             missing,
+            reuse_header: true,
         };
         Ok(())
     }
@@ -201,26 +227,39 @@ impl Document {
         );
         let mut values = translations.iter();
         let output = match &self.content {
-            Content::Po { catalog, missing } => {
+            Content::Po {
+                catalog,
+                missing,
+                reuse_header,
+            } => {
                 let mut catalog = catalog.as_ref().clone();
-                if !missing.is_empty() {
-                    let subset = rspolib::pofile(translations[0].as_str())?;
-                    let mut source_subset = catalog.clone();
-                    source_subset.entries = missing
-                        .iter()
-                        .map(|i| catalog.entries[*i].clone())
-                        .collect();
-                    validate_po(&source_subset.to_string(), &translations[0])?;
-                    for (index, translated) in missing
-                        .iter()
-                        .zip(subset.entries.iter().filter(|e| !e.obsolete))
-                    {
+                for (position, translation) in translations.iter().enumerate() {
+                    self.validate_unit(position, translation)?;
+                    let subset = rspolib::pofile(translation.as_str())?;
+                    if position == 0 && !reuse_header {
+                        // Choose one translated header, never a last-response-wins merge.
+                        catalog.metadata = subset.metadata.clone();
+                        catalog.metadata_is_fuzzy = subset.metadata_is_fuzzy;
+                    } else {
+                        for key in ["Language", "Plural-Forms"] {
+                            ensure!(
+                                catalog.metadata.get(key) == subset.metadata.get(key),
+                                "gettext subcatalog headers disagree on {key}"
+                            );
+                        }
+                    }
+                    if let Some(index) = missing.get(position) {
+                        let translated = subset
+                            .entries
+                            .iter()
+                            .find(|e| !e.obsolete && !e.msgid.is_empty())
+                            .context("missing translated gettext entry")?;
                         catalog.entries[*index].msgstr = translated.msgstr.clone();
                         catalog.entries[*index].msgstr_plural = translated.msgstr_plural.clone();
                         catalog.entries[*index].flags.retain(|f| f != "fuzzy");
                     }
                 }
-                catalog.to_string()
+                po_string(&catalog)
             }
             Content::Whole => translations[0].clone(),
             Content::Ranges { source, ranges } => {
@@ -480,6 +519,31 @@ fn apple_entries(text: &str) -> Result<BTreeMap<String, Range<usize>>> {
     }
     ensure!(text[end..].trim().is_empty(), "invalid .strings syntax");
     Ok(entries)
+}
+
+fn po_units(catalog: &rspolib::POFile, missing: &[usize]) -> Vec<String> {
+    let mut subset = catalog.clone();
+    missing
+        .iter()
+        .map(|index| {
+            // A complete entry is indivisible, including its context, comments and plurals.
+            subset.entries = vec![catalog.entries[*index].clone()];
+            po_string(&subset)
+        })
+        .collect()
+}
+
+fn po_string(catalog: &rspolib::POFile) -> String {
+    let mut header = catalog.clone();
+    header.entries.clear();
+    let mut output = header.to_string();
+    for entry in &catalog.entries {
+        output.push('\n');
+        // rspolib's default wrapping loses comment prefixes on long lines and
+        // its whole-file serializer moves obsolete entries to the end.
+        output.push_str(&entry.to_string_with_wrapwidth(usize::MAX));
+    }
+    output
 }
 
 fn validate_po(source: &str, output: &str) -> Result<()> {

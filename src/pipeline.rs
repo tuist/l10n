@@ -1,7 +1,7 @@
 use crate::{
     cache::{self, Cache},
     config::{safe_path, Item},
-    document::{self, Document},
+    document::Document,
     locks::{self, Lock, ENGINE_VERSION},
     provider::Provider,
 };
@@ -188,6 +188,8 @@ pub fn translate(
                     let output = provider.translate(item, &units, feedback.as_deref())?;
                     summary.translated_units += output.len();
                     for (index, text) in missing[start..end].iter().zip(output) {
+                        // Reject invalid pieces before spending calls on later batches.
+                        doc.validate_unit(*index, &text)?;
                         translated[*index] = Some(text);
                     }
                     start = end;
@@ -196,16 +198,10 @@ pub fn translate(
                     .iter()
                     .map(|t| t.clone().context("missing translation unit"))
                     .collect::<Result<Vec<_>>>()?;
-                // Revalidate cached units too. Catalogs validate each msgstr after assembly.
-                let extension = Path::new(&item.source)
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase();
-                if !matches!(extension.as_str(), "po" | "pot") {
-                    for (source, value) in doc.units.iter().zip(&values) {
-                        document::validate_tokens(source, value)?;
-                    }
+                // Revalidate cached pieces too; assembly and repository validation
+                // still run before any unit, output, lock or checkpoint is persisted.
+                for (index, value) in values.iter().enumerate() {
+                    doc.validate_unit(index, value)?;
                 }
                 let rendered = doc.render(&values)?;
                 validate_command(root, item, &rendered)?;

@@ -119,7 +119,18 @@ fn translates_preserving_structure_and_only_requests_changed_units() {
         "messages.json",
         r#"{"greeting":"Hello {name}","nested":["Welcome",7,false],"empty":""}"#,
     );
-    let provider = Provider::new(german);
+    let provider = Provider::new(|units, index| {
+        german(units, index)
+            .into_iter()
+            .map(|text| {
+                if text.chars().any(char::is_alphanumeric) {
+                    text
+                } else {
+                    String::new()
+                }
+            })
+            .collect()
+    });
     let first = success(run(root.path(), Some(&provider), &["translate"]));
     assert_eq!(first["changed"].as_array().unwrap().len(), 4);
     assert!(root
@@ -307,16 +318,24 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
         "L10N.md",
         "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 1\n---\n",
     );
-    write(root.path(), "source.json", r#"{"message":"Hello {name}"}"#);
+    write(
+        root.path(),
+        "source.json",
+        r#"{"a":"Stable","message":"Hello {name}"}"#,
+    );
     write(root.path(), "de.json", "previous translation\n");
     let provider = Provider::new(|units, index| {
         if index == 0 {
-            vec!["Hallo".into()]
+            units
+                .iter()
+                .map(|text| text.replace("Hello {name}", "Hallo"))
+                .collect()
         } else {
             german(units, index)
         }
     });
     let recovered = run(root.path(), Some(&provider), &["translate"]);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("invalid translation unit 2"));
     assert!(String::from_utf8_lossy(&recovered.stderr)
         .contains("translation changed placeholders, code, or URLs"));
     success(recovered);
@@ -458,13 +477,18 @@ fn validates_native_catalog_keys_and_gettext_values() {
             }
         });
         success(run(root.path(),Some(&provider),&["translate"]));
-        assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
+        let expected = if extension == "pot" {
+            rspolib::pofile(translated).unwrap().to_string()
+        } else {
+            translated.to_owned()
+        };
+        assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),expected);
         fs::remove_dir_all(root.path().join(".10n")).unwrap();
         fs::remove_dir_all(root.path().join(".l10n/cache")).unwrap();
         let text = translated.replace("greeting","different-key").replace("name=\"hello\"","name=\"changed\"").replace("msgid \"Hello", "msgid \"Changed");
         let invalid = Provider::new(move |_,_| vec![text.clone()]);
         assert!(!run(root.path(),Some(&invalid),&["translate"]).status.success(),"{extension} key mutation accepted");
-        assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
+        assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),expected);
     }
 }
 
@@ -927,4 +951,226 @@ fn gettext_locks_ignore_reference_churn_reuse_messages_and_invalidate_on_context
     )
     .unwrap();
     assert_eq!(catalog.entries[0].msgstr.as_deref(), Some("Servus"));
+}
+
+#[test]
+fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid_entries() {
+    fn serialize(catalog: &rspolib::POFile) -> String {
+        let mut header = catalog.clone();
+        header.entries.clear();
+        let mut output = header.to_string();
+        for entry in &catalog.entries {
+            output.push('\n');
+            output.push_str(&entry.to_string_with_wrapwidth(usize::MAX));
+        }
+        output
+    }
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.pot': 'de.po'}\ntargets: [de]\nretries: 0\n---\n",
+    );
+    let mut source = String::from("# Dashboard builds\nmsgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\n");
+    // Comparable to the 123 KB / 614-msgid dashboard template, without an external fixture.
+    for index in 0..613 {
+        source.push_str(&format!("#. Dashboard build status and duration display for the selected project and platform\n#: lib/tuist_web/live/dashboard_builds.ex:{index}\n#, elixir-format\nmsgctxt \"panel {}\"\nmsgid \"Build {index} for %{{name}}\"\n", index % 3));
+        if index % 7 == 0 {
+            source.push_str(&format!("msgid_plural \"Builds {index} for %{{names}}\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n\n"));
+        } else {
+            source.push_str("msgstr \"\"\n\n");
+        }
+    }
+    assert!(source.len() > 123_000);
+    write(root.path(), "source.pot", &source);
+    let translate = |units: &[String], _: usize| {
+        units
+            .iter()
+            .map(|unit| {
+                // A whole-catalog-sized unit is rejected, not silently handled by the fake.
+                if unit.len() > 6_000 {
+                    return String::new();
+                }
+                let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                catalog.metadata.insert("Language".into(), "de".into());
+                catalog
+                    .metadata
+                    .insert("Plural-Forms".into(), "nplurals=2; plural=(n != 1);".into());
+                for entry in &mut catalog.entries {
+                    entry.flags.retain(|flag| flag != "fuzzy");
+                    if let Some(plural) = &entry.msgid_plural {
+                        entry.msgstr_plural = vec![
+                            entry.msgid.replace("Build", "Bau"),
+                            plural.replace("Builds", "Bauten"),
+                        ];
+                    } else {
+                        entry.msgstr = Some(entry.msgid.replace("Build", "Bau"));
+                    }
+                }
+                serialize(&catalog)
+            })
+            .collect::<Vec<_>>()
+    };
+    let provider = Provider::new(translate);
+    let first = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(first["translated_units"], 613);
+    assert!(provider.count() > 1);
+    for request in provider.requests.lock().unwrap().iter() {
+        let units: Vec<String> =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert!(units.len() <= 40);
+        for unit in units {
+            assert!(unit.len() < 6_000);
+            assert_eq!(rspolib::pofile(unit.as_str()).unwrap().entries.len(), 1);
+        }
+    }
+    let baseline = fs::read_to_string(root.path().join("de.po")).unwrap();
+    let original = rspolib::pofile(source.as_str()).unwrap();
+    let output = rspolib::pofile(baseline.as_str()).unwrap();
+    assert_eq!(output.header, original.header);
+    assert_eq!(output.metadata["Language"], "de");
+    assert_eq!(output.entries.len(), original.entries.len());
+    for (source, target) in original.entries.iter().zip(&output.entries) {
+        assert_eq!(source.msgid, target.msgid);
+        assert_eq!(source.msgid_plural, target.msgid_plural);
+        assert_eq!(source.msgctxt, target.msgctxt);
+        assert_eq!(source.comment, target.comment);
+        assert_eq!(source.occurrences, target.occurrences);
+        if let Some(plural) = &source.msgid_plural {
+            assert_eq!(
+                target.msgstr_plural[0],
+                source.msgid.replace("Build", "Bau")
+            );
+            assert_eq!(target.msgstr_plural[1], plural.replace("Builds", "Bauten"));
+        }
+    }
+    let count = provider.count();
+    assert_eq!(
+        success(run(root.path(), Some(&provider), &["translate"]))["skipped"],
+        1
+    );
+    assert_eq!(provider.count(), count);
+    let lock = fs::read(root.path().join(".10n/source.pot/de.lock")).unwrap();
+    let cache_files = fs::read_dir(root.path().join(".l10n/cache"))
+        .unwrap()
+        .count();
+    // More than one engine batch must also be bounded when only missing entries are sent.
+    let changed = source
+        .replace("Build ", "New build ")
+        .replace("Builds ", "New builds ")
+        .replace("New build 1 for", "Build 1 for");
+    write(root.path(), "source.pot", &changed);
+    for corruption in [
+        "context",
+        "plural-token",
+        "plural-count",
+        "header",
+        "comment",
+        "fuzzy",
+    ] {
+        let invalid = Provider::new(move |units, index| {
+            let mut translated = translate(units, index);
+            for unit in &mut translated {
+                let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                let entry = &mut catalog.entries[0];
+                match corruption {
+                    "context" => entry.msgctxt = Some("wrong".into()),
+                    "plural-token" if entry.msgid_plural.is_some() => {
+                        entry.msgstr_plural[1] = "Lost placeholder".into()
+                    }
+                    "plural-count" if entry.msgid_plural.is_some() => {
+                        entry.msgstr_plural.pop();
+                    }
+                    "header" if entry.msgid_plural.is_some() => {
+                        catalog.metadata.insert("Language".into(), "fr".into());
+                    }
+                    "comment" => entry.comment = Some("changed".into()),
+                    "fuzzy" => entry.flags.push("fuzzy".into()),
+                    _ => {}
+                }
+                *unit = serialize(&catalog);
+            }
+            translated
+        });
+        assert!(
+            !run(root.path(), Some(&invalid), &["translate"])
+                .status
+                .success(),
+            "accepted {corruption}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("de.po")).unwrap(),
+            baseline
+        );
+        assert_eq!(
+            fs::read(root.path().join(".10n/source.pot/de.lock")).unwrap(),
+            lock
+        );
+        assert_eq!(
+            fs::read_dir(root.path().join(".l10n/cache"))
+                .unwrap()
+                .count(),
+            cache_files
+        );
+    }
+    let incremental = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(incremental["translated_units"], 612);
+    assert!(provider.count() > count + 1);
+    let output = fs::read_to_string(root.path().join("de.po")).unwrap();
+    assert_eq!(
+        rspolib::pofile(output.as_str()).unwrap().entries[1].msgstr,
+        rspolib::pofile(baseline.as_str()).unwrap().entries[1].msgstr
+    );
+    for request in &provider.requests.lock().unwrap()[count..] {
+        assert!(!request["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Build 1 for"));
+    }
+    let count = provider.count();
+    assert_eq!(
+        success(run(root.path(), Some(&provider), &["translate"]))["skipped"],
+        1
+    );
+    assert_eq!(provider.count(), count);
+}
+
+#[test]
+fn gettext_empty_and_header_only_catalogs_translate_and_reuse_target_metadata() {
+    for source in [
+        "",
+        "# Header only\nmsgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n",
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.po': 'de.po'}\ntargets: [de]\nretries: 0\n---\n",
+        );
+        write(root.path(), "source.po", source);
+        let provider = Provider::new(|units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    catalog.metadata.insert("Language".into(), "de".into());
+                    catalog
+                        .metadata
+                        .insert("Plural-Forms".into(), "nplurals=2; plural=(n != 1);".into());
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        let output = fs::read_to_string(root.path().join("de.po")).unwrap();
+        assert_eq!(
+            rspolib::pofile(output.as_str()).unwrap().metadata["Language"],
+            "de"
+        );
+        assert_eq!(
+            success(run(root.path(), Some(&provider), &["translate"]))["skipped"],
+            1
+        );
+        assert_eq!(provider.count(), 1);
+    }
 }
