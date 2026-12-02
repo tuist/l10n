@@ -17,7 +17,7 @@ inputs:
     description: GitHub token with contents and pull-requests write permission
     default: ${{ github.token }}
   cache:
-    description: Use Struo's configured cache; configure Tuist in the caller's struo.toml
+    description: Also use Struo's configured remote cache; GitHub Actions translation memory is always enabled
     default: 'true'
   branch:
     description: Dedicated automation branch; do not edit it manually
@@ -37,6 +37,13 @@ runs:
         STRUO_INSTALL_VERSION: ${{ inputs.struo-version }}
         L10N_USE_CACHE: ${{ inputs.cache }}
       run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+    - name: Restore translation memory
+      id: memory
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .l10n/cache
+        key: l10n-units-v1-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: l10n-units-v1-${{ runner.os }}-${{ github.job }}-
     - name: Recover pending translation pull request
       shell: bash
       env:
@@ -68,6 +75,13 @@ runs:
           echo '.10n/**/*.lock'
           echo "$delimiter"
         } >> "$GITHUB_OUTPUT"
+    # Keep completed, validated pieces even if a later source fails translation.
+    - name: Save translation memory
+      if: ${{ always() && steps.memory.outputs.cache-primary-key != '' && hashFiles('.l10n/cache/*.json') != '' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .l10n/cache
+        key: ${{ steps.memory.outputs.cache-primary-key }}
     # Always run: create-pull-request also closes an obsolete PR when the tree matches main.
     - name: Create or update translation pull request
       id: pr

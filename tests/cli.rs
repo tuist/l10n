@@ -39,7 +39,8 @@ impl Provider {
                     let index = captured.lock().unwrap().len();
                     let output = reply(&units, index);
                     captured.lock().unwrap().push(input);
-                    request.respond(Response::from_string(json!({"choices":[{"finish_reason":"stop","message":{"content":serde_json::to_string(&output).unwrap()}}]}).to_string()).with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap())).unwrap();
+                    // Timeout tests deliberately disconnect before the response.
+                    let _ = request.respond(Response::from_string(json!({"choices":[{"finish_reason":"stop","message":{"content":serde_json::to_string(&output).unwrap()}}]}).to_string()).with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap()));
                 }
             }
         });
@@ -392,6 +393,62 @@ fn model_changes_invalidate_translation_memory_and_manual_edits_are_protected() 
     assert_eq!(
         fs::read_to_string(root.path().join("de.txt")).unwrap(),
         "Human correction"
+    );
+}
+
+#[test]
+fn completion_deadline_is_configurable_without_invalidating_translations() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.txt': 'de.txt'}\ntargets: [de]\nretries: 0\n---\n",
+    );
+    write(root.path(), "source.txt", "Hello {name}\n");
+    let provider = Provider::new(|units, index| {
+        thread::sleep(Duration::from_millis(1500));
+        german(units, index)
+    });
+    let translate = |timeout: &str| {
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .arg("-C")
+            .arg(root.path())
+            .arg("translate")
+            .env("L10N_API_URL", &provider.url)
+            .env("L10N_API_KEY", "test-not-a-real-secret")
+            .env("L10N_REQUEST_TIMEOUT_SECONDS", timeout)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GITHUB_OUTPUT")
+            .output()
+            .unwrap()
+    };
+    for invalid in ["0", "-1", "not-a-number"] {
+        let rejected = translate(invalid);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr)
+            .contains("L10N_REQUEST_TIMEOUT_SECONDS must be"));
+    }
+    let expired = translate("1");
+    assert!(!expired.status.success());
+    let error = String::from_utf8_lossy(&expired.stderr);
+    assert!(error.contains("timeout: 1 seconds"), "{error}");
+    assert!(error.contains("timed out"), "{error}");
+    assert!(!root.path().join("de.txt").exists());
+    assert!(!root.path().join(".10n/source.txt/de.lock").exists());
+    success(translate("4"));
+    assert_eq!(provider.count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.txt")).unwrap(),
+        "Hallo {name}\n"
+    );
+    let lock = fs::read(root.path().join(".10n/source.txt/de.lock")).unwrap();
+    let noop = success(translate("2"));
+    assert_eq!(noop["skipped"], 1);
+    assert_eq!(noop["changed"], json!([]));
+    assert_eq!(provider.count(), 2);
+    assert_eq!(
+        fs::read(root.path().join(".10n/source.txt/de.lock")).unwrap(),
+        lock
     );
 }
 

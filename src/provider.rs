@@ -7,6 +7,7 @@ use std::time::Duration;
 pub struct Provider {
     pub endpoint: String,
     client: Client,
+    timeout: Duration,
 }
 
 impl Provider {
@@ -26,10 +27,17 @@ impl Provider {
                     && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))),
             "L10N_API_URL requires HTTPS (except loopback for testing)"
         );
+        let seconds = std::env::var("L10N_REQUEST_TIMEOUT_SECONDS")
+            .map(|value| value.parse::<u32>())
+            .unwrap_or(Ok(600))
+            .context("L10N_REQUEST_TIMEOUT_SECONDS must be a positive integer")?;
+        ensure!(seconds > 0, "L10N_REQUEST_TIMEOUT_SECONDS must be positive");
+        let timeout = Duration::from_secs(u64::from(seconds));
         Ok(Self {
             endpoint,
+            timeout,
             client: Client::builder()
-                .timeout(Duration::from_secs(180))
+                .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })
@@ -64,7 +72,12 @@ impl Provider {
                 .bearer_auth(&token)
                 .json(&json!({"model":item.model,"messages":messages}))
                 .send()
-                .context("translation provider request failed")?;
+                .with_context(|| {
+                    format!(
+                        "translation provider request failed (timeout: {} seconds)",
+                        self.timeout.as_secs()
+                    )
+                })?;
             let status = current.status();
             if (status.as_u16() == 429 || status.is_server_error()) && attempt < 2 {
                 std::thread::sleep(Duration::from_secs(1 << attempt));

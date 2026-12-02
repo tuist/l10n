@@ -33,6 +33,8 @@ l10n plan
 l10n translate
 ```
 
+Completion requests have a ten-minute deadline. Set `L10N_REQUEST_TIMEOUT_SECONDS` to a positive integer to override it, including in your workflow's `env`.
+
 Commit the translations and `.10n/` locks. l10n skips unchanged inputs and protects manual translation edits. Ignore `.l10n/` in Git; it holds the local cache and run report.
 
 ## 🤖 GitHub Actions
@@ -65,3 +67,5 @@ jobs:
 ```
 
 Enable **Allow GitHub Actions to create and approve pull requests** in your repository's Actions settings. The action creates or updates one PR when translations change. Pin the action to a release commit for reproducible runs. Pass a GitHub App token through `token` if the translation PR needs to trigger other workflows.
+
+The action saves validated translation pieces in GitHub Actions cache, including after a failed translation run. Later runs reuse unchanged pieces; changing the configured provider, model, language, or guidance gives them new cache keys. This also works with `cache: 'false'`, which disables only the optional Struo remote cache.
