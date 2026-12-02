@@ -24,8 +24,11 @@ class ReleaseTests(unittest.TestCase):
         shutil.copy(REPO / "cliff.toml", self.root)
         self.tools = self.root / "tools"
         self.tools.mkdir()
-        cliff = shutil.which("git-cliff")
-        self.assertIsNotNone(cliff, "install git-cliff before running this test")
+        # Resolve the pinned binary before entering fixtures without mise config.
+        # PATH may contain a shim, which recurses through our offline wrapper.
+        cliff = subprocess.check_output(
+            ["mise", "which", "git-cliff"], cwd=REPO, text=True,
+        ).strip()
         self.wrapper = self.tools / "git-cliff"
         self.wrapper.write_text(f'#!/usr/bin/env bash\nexec "{cliff}" --offline "$@"\n')
         self.wrapper.chmod(0o755)
