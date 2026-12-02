@@ -71,7 +71,8 @@ impl Document {
                     body,
                     Options::ENABLE_TABLES
                         | Options::ENABLE_STRIKETHROUGH
-                        | Options::ENABLE_FOOTNOTES,
+                        | Options::ENABLE_FOOTNOTES
+                        | Options::ENABLE_HEADING_ATTRIBUTES,
                 )
                 .into_offset_iter()
                 {
@@ -255,7 +256,8 @@ impl Document {
                         text,
                         Options::ENABLE_TABLES
                             | Options::ENABLE_STRIKETHROUGH
-                            | Options::ENABLE_FOOTNOTES,
+                            | Options::ENABLE_FOOTNOTES
+                            | Options::ENABLE_HEADING_ATTRIBUTES,
                     )
                     .filter_map(|event| match event {
                         Event::Text(_) => None,

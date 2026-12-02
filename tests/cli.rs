@@ -113,7 +113,7 @@ fn config(root: &Path) {
 fn translates_preserving_structure_and_only_requests_changed_units() {
     let root = TempDir::new().unwrap();
     config(root.path());
-    write(root.path(),"docs/guide/start.md","---\ntitle: Hello\nslug: start\n---\n# Hello {name}\n\nRead [Hello](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
+    write(root.path(),"docs/guide/start.md","---\ntitle: Hello\nslug: start\n---\n# Hello {name} {#Hello .Hello}\n\nRead [Hello](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
     write(
         root.path(),
         "messages.json",
@@ -128,7 +128,7 @@ fn translates_preserving_structure_and_only_requests_changed_units() {
         .is_file());
     assert!(root.path().join(".10n/messages.json/de.lock").is_file());
     assert!(!root.path().join(".glossia").exists());
-    assert_eq!(fs::read_to_string(root.path().join("i18n/de/guide/start.md")).unwrap(),"---\ntitle: Hello\nslug: start\n---\n# Hallo {name}\n\nLesen [Hallo](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
+    assert_eq!(fs::read_to_string(root.path().join("i18n/de/guide/start.md")).unwrap(),"---\ntitle: Hello\nslug: start\n---\n# Hallo {name} {#Hello .Hello}\n\nLesen [Hallo](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
     let messages: Value =
         serde_json::from_str(&fs::read_to_string(root.path().join("messages/de.json")).unwrap())
             .unwrap();
