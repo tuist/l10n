@@ -37,6 +37,12 @@ runs:
         STRUO_INSTALL_VERSION: ${{ inputs.struo-version }}
         L10N_USE_CACHE: ${{ inputs.cache }}
       run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+    - name: Recover pending translation pull request
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        L10N_BRANCH: ${{ inputs.branch }}
+      run: python3 "$GITHUB_ACTION_PATH/action/recover.py"
     - name: Translate changed content
       id: translate
       shell: bash
@@ -47,11 +53,16 @@ runs:
       run: |
         args=()
         if [[ "$L10N_USE_CACHE" == true ]]; then args+=(--cache); fi
-        l10n translate "${args[@]}"
+        if jq -e '.retired_all' .l10n/pending.json >/dev/null; then
+          printf '{"changed":[]}\n' > .l10n/report.json
+        else
+          l10n translate "${args[@]}"
+        fi
         # Use a random delimiter because these paths come from repository config.
         delimiter="L10N_PATHS_$(openssl rand -hex 16)"
         {
           echo "paths<<$delimiter"
+          jq -r '.paths[]' .l10n/pending.json
           jq -r '.changed[]' .l10n/report.json
           # Keep this input nonempty on a no-op: an empty add-paths stages everything.
           echo '.10n/**/*.lock'
