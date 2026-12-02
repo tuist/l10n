@@ -24,10 +24,10 @@ fn node(kind: &str, label: &str, metadata: Value, children: Vec<Value>) -> Value
 }
 
 pub fn path(source: &str, locale: &str) -> String {
-    format!(".glossia/{source}/{locale}.lock")
+    format!(".10n/{source}/{locale}.lock")
 }
 
-// Keep Glossia's format and namespace so an existing repo can move between runners.
+// Keep Glossia's lock format under l10n's own directory.
 // Unknown fields survive reads; new engine fingerprints deliberately invalidate old inputs.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Lock {
@@ -207,7 +207,7 @@ pub fn po_units(source: &str) -> Result<BTreeMap<String, String>> {
 
 pub fn all(root: &Path) -> Result<Vec<(String, String, Lock)>> {
     let mut locks = Vec::new();
-    let directory = safe_path(root, ".glossia")?;
+    let directory = safe_path(root, ".10n")?;
     if !directory.exists() {
         return Ok(locks);
     }

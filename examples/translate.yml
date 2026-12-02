@@ -7,7 +7,6 @@ on:
 permissions:
   contents: write
   pull-requests: write
-  id-token: write
 
 concurrency:
   group: translations
@@ -22,3 +21,4 @@ jobs:
       - uses: tuist/l10n@main
         with:
           api-key: ${{ secrets.L10N_API_KEY }}
+          cache: 'false'

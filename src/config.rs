@@ -219,7 +219,7 @@ pub fn plan(root: &Path, locale_filter: Option<&str>) -> Result<Vec<Item>> {
         .filter_entry(|e| {
             !matches!(
                 e.file_name().to_str(),
-                Some(".git" | ".glossia" | ".l10n" | ".struo" | "target")
+                Some(".git" | ".10n" | ".l10n" | ".struo" | "target")
             )
         })
         .build()
@@ -408,7 +408,7 @@ pub fn plan(root: &Path, locale_filter: Option<&str>) -> Result<Vec<Item>> {
                         ensure!(
                             !Path::new(&output).components().any(|c| matches!(
                                 c.as_os_str().to_str(),
-                                Some(".l10n" | ".glossia" | "L10N" | "L10N.md")
+                                Some(".l10n" | ".10n" | "L10N" | "L10N.md")
                             )),
                             "output would overwrite translation configuration: {output}"
                         );

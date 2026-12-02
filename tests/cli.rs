@@ -120,6 +120,12 @@ fn translates_preserving_structure_and_only_requests_changed_units() {
     let provider = Provider::new(german);
     let first = success(run(root.path(), Some(&provider), &["translate"]));
     assert_eq!(first["changed"].as_array().unwrap().len(), 4);
+    assert!(root
+        .path()
+        .join(".10n/docs/guide/start.md/de.lock")
+        .is_file());
+    assert!(root.path().join(".10n/messages.json/de.lock").is_file());
+    assert!(!root.path().join(".glossia").exists());
     assert_eq!(fs::read_to_string(root.path().join("i18n/de/guide/start.md")).unwrap(),"---\ntitle: Hello\nslug: start\n---\n# Hallo {name}\n\nLesen [Hallo](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
     let messages: Value =
         serde_json::from_str(&fs::read_to_string(root.path().join("messages/de.json")).unwrap())
@@ -150,6 +156,7 @@ fn translates_preserving_structure_and_only_requests_changed_units() {
 fn scoped_rules_locale_overlays_exclusions_and_output_collisions() {
     let root = TempDir::new().unwrap();
     config(root.path());
+    write(root.path(), ".10n/L10N.md", "---\nsources: [\n---\n");
     write(root.path(), "docs/a.md", "Hello");
     write(root.path(), "docs/private.md", "Hello");
     write(root.path(),"docs/L10N.md","---\ntargets: {de: German, ja: Japanese}\nexclude: ['docs/private.md']\n---\nDocumentation voice.\n");
@@ -206,7 +213,7 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
             .contains("placeholders")
     );
     let before = fs::read(root.path().join("de.json")).unwrap();
-    let state = fs::read(root.path().join(".glossia/source.json/de.lock")).unwrap();
+    let state = fs::read(root.path().join(".10n/source.json/de.lock")).unwrap();
     write(
         root.path(),
         "source.json",
@@ -217,7 +224,7 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
     assert!(!failure.status.success());
     assert_eq!(fs::read(root.path().join("de.json")).unwrap(), before);
     assert_eq!(
-        fs::read(root.path().join(".glossia/source.json/de.lock")).unwrap(),
+        fs::read(root.path().join(".10n/source.json/de.lock")).unwrap(),
         state
     );
 }
@@ -226,7 +233,13 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
 fn rejects_escaping_and_symlink_outputs_before_provider_calls() {
     let root = TempDir::new().unwrap();
     write(root.path(), "source.txt", "Hello");
-    for template in ["../escape.txt", "/tmp/escape.txt", ".git/config", "L10N.md"] {
+    for template in [
+        "../escape.txt",
+        "/tmp/escape.txt",
+        ".git/config",
+        "L10N.md",
+        ".10n/source.txt/de.lock",
+    ] {
         write(
             root.path(),
             "L10N.md",
@@ -307,7 +320,7 @@ fn custom_validator_sees_real_path_and_restores_existing_file_on_failure() {
         fs::read_to_string(root.path().join("de.custom")).unwrap(),
         "original"
     );
-    assert!(!root.path().join(".glossia/source.custom/de.lock").exists());
+    assert!(!root.path().join(".10n/source.custom/de.lock").exists());
 }
 
 #[test]
@@ -325,7 +338,7 @@ fn validates_native_catalog_keys_and_gettext_values() {
         let provider = Provider::new(move |_,_| vec![text.clone()]);
         success(run(root.path(),Some(&provider),&["translate"]));
         assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
-        fs::remove_dir_all(root.path().join(".glossia")).unwrap();
+        fs::remove_dir_all(root.path().join(".10n")).unwrap();
         fs::remove_dir_all(root.path().join(".l10n/cache")).unwrap();
         let text = translated.replace("greeting","different-key").replace("name=\"hello\"","name=\"changed\"").replace("msgid \"Hello", "msgid \"Changed");
         let invalid = Provider::new(move |_,_| vec![text.clone()]);
@@ -363,12 +376,12 @@ fn model_changes_invalidate_translation_memory_and_manual_edits_are_protected() 
         fs::read_to_string(root.path().join("de.txt")).unwrap(),
         "Servus"
     );
-    let baseline = fs::read(root.path().join(".glossia/source.txt/de.lock")).unwrap();
+    let baseline = fs::read(root.path().join(".10n/source.txt/de.lock")).unwrap();
     write(root.path(), "de.txt", "Human correction");
     let noop = success(run(root.path(), Some(&provider), &["translate"]));
     assert_eq!(noop["changed"], json!([]));
     assert_eq!(
-        fs::read(root.path().join(".glossia/source.txt/de.lock")).unwrap(),
+        fs::read(root.path().join(".10n/source.txt/de.lock")).unwrap(),
         baseline
     );
     write(root.path(), "source.txt", "Welcome");
@@ -499,7 +512,7 @@ fn imports_glossia_locks_and_records_git_provenance_without_blessing_external_ed
         serde_json::from_str(include_str!("fixtures/glossia.lock.json")).unwrap();
     let source = legacy["source_path"].as_str().unwrap().to_owned();
     let output = legacy["output_path"].as_str().unwrap().to_owned();
-    let path = format!(".glossia/{source}/de.lock");
+    let path = format!(".10n/{source}/de.lock");
     write(
         root.path(),
         "L10N.md",
@@ -607,7 +620,7 @@ fn gettext_locks_ignore_reference_churn_reuse_messages_and_invalidate_on_context
             .collect()
     });
     success(run(root.path(), Some(&provider), &["translate"]));
-    let baseline = fs::read(root.path().join(".glossia/source.pot/de.lock")).unwrap();
+    let baseline = fs::read(root.path().join(".10n/source.pot/de.lock")).unwrap();
     let churn = source.replace(
         "#: src/b.rs:2 src/a.rs:9",
         "#: src/a.rs:99\n#: src/b.rs:44 src/a.rs:42",
@@ -617,7 +630,7 @@ fn gettext_locks_ignore_reference_churn_reuse_messages_and_invalidate_on_context
     assert_eq!(noop["changed"], json!([]));
     assert_eq!(provider.count(), 1);
     assert_eq!(
-        fs::read(root.path().join(".glossia/source.pot/de.lock")).unwrap(),
+        fs::read(root.path().join(".10n/source.pot/de.lock")).unwrap(),
         baseline
     );
     write(

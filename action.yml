@@ -54,7 +54,7 @@ runs:
           echo "paths<<$delimiter"
           jq -r '.changed[]' .l10n/report.json
           # Keep this input nonempty on a no-op: an empty add-paths stages everything.
-          echo '.glossia/**/*.lock'
+          echo '.10n/**/*.lock'
           echo "$delimiter"
         } >> "$GITHUB_OUTPUT"
     # Always run: create-pull-request also closes an obsolete PR when the tree matches main.
