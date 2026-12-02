@@ -44,6 +44,12 @@ runs:
         path: .l10n/cache
         key: l10n-units-v1-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: l10n-units-v1-${{ runner.os }}-${{ github.job }}-
+    - name: Restore durable file checkpoints
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        L10N_BRANCH: ${{ inputs.branch }}
+      run: python3 "$GITHUB_ACTION_PATH/action/checkpoint.py" restore
     - name: Recover pending translation pull request
       shell: bash
       env:
@@ -57,13 +63,15 @@ runs:
         L10N_API_KEY: ${{ inputs.api-key }}
         L10N_API_URL: ${{ inputs.api-url }}
         L10N_USE_CACHE: ${{ inputs.cache }}
+        GH_TOKEN: ${{ inputs.token }}
+        L10N_BRANCH: ${{ inputs.branch }}
       run: |
         args=()
         if [[ "$L10N_USE_CACHE" == true ]]; then args+=(--cache); fi
         if jq -e '.retired_all' .l10n/pending.json >/dev/null; then
           printf '{"changed":[]}\n' > .l10n/report.json
         else
-          l10n translate "${args[@]}"
+          l10n translate "${args[@]}" --checkpoint "$GITHUB_ACTION_PATH/action/checkpoint.py"
         fi
         # Use a random delimiter because these paths come from repository config.
         delimiter="L10N_PATHS_$(openssl rand -hex 16)"

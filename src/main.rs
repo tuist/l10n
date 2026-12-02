@@ -35,6 +35,9 @@ enum Command {
         /// Use Struo's configured cache, including Tuist, for translation memory
         #[arg(long)]
         cache: bool,
+        /// Run this program with each validated file checkpoint as JSON on stdin
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
     },
 }
 
@@ -60,12 +63,22 @@ fn run() -> Result<()> {
             let plan = config::plan(&root, locale.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
-        Command::Translate { locale, cache } => {
+        Command::Translate {
+            locale,
+            cache,
+            checkpoint,
+        } => {
             let plan = config::plan(&root, locale.as_deref())?;
             if plan.is_empty() && locks::all(&root)?.is_empty() {
                 bail!("no translation sources matched; check L10N.md and --locale");
             }
-            let summary = pipeline::translate(&root, &plan, cache, locale.as_deref())?;
+            let summary = pipeline::translate(
+                &root,
+                &plan,
+                cache,
+                locale.as_deref(),
+                checkpoint.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
     }

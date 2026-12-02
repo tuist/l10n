@@ -55,7 +55,7 @@ permissions:
 
 concurrency:
   group: translations
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   translate:
@@ -70,4 +70,6 @@ jobs:
 
 Enable **Allow GitHub Actions to create and approve pull requests** in your repository's Actions settings. The action creates or updates one PR when translations change. Pin the action to a release commit for reproducible runs. Pass a GitHub App token through `token` if the translation PR needs to trigger other workflows.
 
-The action saves validated translation pieces in GitHub Actions cache, including after a failed translation run. Later runs reuse unchanged pieces; changing the configured provider, model, language, or guidance gives them new cache keys. This also works with `cache: 'false'`, which disables only the optional Struo remote cache.
+Before starting the next file, the action checkpoints each validated translation, lock, and translation memory on `l10n/translations-checkpoints` (or `<branch>-checkpoints` for a custom branch). New commits can cancel older runs without losing completed files. The next run restores and revalidates that memory; only unfinished or changed work needs inference. Do not edit or delete the checkpoint branch manually.
+
+GitHub Actions cache also speeds up restores. Both persistence mechanisms work with `cache: 'false'`, which disables only the optional Struo remote cache. Changing the provider, model, language, or guidance gives translation pieces new cache keys.

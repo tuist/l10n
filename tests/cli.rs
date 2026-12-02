@@ -316,7 +316,10 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
             german(units, index)
         }
     });
-    success(run(root.path(), Some(&provider), &["translate"]));
+    let recovered = run(root.path(), Some(&provider), &["translate"]);
+    assert!(String::from_utf8_lossy(&recovered.stderr)
+        .contains("translation changed placeholders, code, or URLs"));
+    success(recovered);
     assert_eq!(provider.count(), 2);
     assert!(
         provider.requests.lock().unwrap()[1]["messages"][2]["content"]

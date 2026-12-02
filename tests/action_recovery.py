@@ -1,5 +1,6 @@
 """Exercise pending-PR recovery with real Git remotes and the built l10n CLI."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 RECOVERY = REPO / "action/recover.py"
+CHECKPOINT = REPO / "action/checkpoint.py"
 BINARY = Path(os.environ.get("L10N_BINARY", REPO / ".struo/out/l10n/l10n")).resolve()
 
 
@@ -22,19 +24,29 @@ class RecoveryTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.calls = []
         calls = self.calls
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        blocked, release = self.blocked, self.release
 
         class Provider(BaseHTTPRequestHandler):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 units = json.loads(request["messages"][1]["content"])
                 calls.append(units)
+                if "Wait for cancellation" in units:
+                    blocked.set()
+                    release.wait(30)
                 output = [s.replace("Hello", "Hallo").replace("Welcome", "Willkommen") for s in units]
                 body = json.dumps({"choices": [{"finish_reason": "stop", "message": {
                     "content": json.dumps(output),
                 }}]}).encode()
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
 
             def log_message(self, *args):
                 pass
@@ -241,6 +253,156 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.calls[-1], ["Hello again"])
         self.assertEqual((checkout / "de.txt").read_text(), self.source.replace("Hello", "Willkommen"))
         self.assertEqual((checkout / "z/de.txt").read_text(), "Hallo again\n")
+
+    def test_cancelled_run_durably_checkpoints_completed_files(self):
+        self.write("z/source.txt", "Wait for cancellation")
+        self.write("L10N.md", "---\nsources: {'source.txt': 'de.txt', 'z/source.txt': 'z/de.txt'}\ntargets: [de]\n---\n")
+        self.git("add", ".")
+        self.commit("add cancellation fixture")
+        self.git("push", "--quiet", "origin", "main")
+        checkout = self.fresh_checkout()
+        (checkout / "unrelated.txt").write_text("do not publish")
+        self.command(checkout, "git", "add", "unrelated.txt")
+        original_index = self.command(checkout, "git", "write-tree").stdout
+        # Simulate the runtime model injected by a workflow, not committed config.
+        with (checkout / "L10N.md").open("a") as file:
+            file.write("\nRuntime guidance only\n")
+        env = dict(self.env, L10N_API_KEY="fixture-not-a-secret")
+        process = subprocess.Popen(["l10n", "translate", "--checkpoint", str(CHECKPOINT)],
+                                   cwd=checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertTrue(self.blocked.wait(15), "second source never started")
+            process.terminate()
+            process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+            self.release.set()
+        self.assertEqual(self.command(checkout, "git", "write-tree").stdout, original_index)
+        self.command(checkout, "git", "fetch", "origin",
+                     "refs/heads/l10n/translations-checkpoints:refs/l10n/checkpoints")
+        records = self.command(checkout, "git", "ls-tree", "-r", "--name-only", "refs/l10n/checkpoints").stdout.splitlines()
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0].startswith("records/"))
+        data = self.command(checkout, "git", "show", f"refs/l10n/checkpoints:{records[0]}").stdout
+        record = json.loads(data)
+        self.assertEqual(record["output"], self.source.replace("Hello", "Hallo"))
+        self.assertEqual(record["lock"]["output_hash"], hashlib.sha256(record["output"].encode()).hexdigest())
+        metadata = self.command(checkout, "git", "log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", "refs/l10n/checkpoints").stdout
+        self.assertEqual(metadata, "l10n[bot] <l10n@users.noreply.github.com>\nl10n[bot] <l10n@users.noreply.github.com>\nchore(l10n): checkpoint validated translations\n\n")
+        shutil.rmtree(checkout)
+        checkout = self.fresh_checkout()
+        # No Actions cache or open PR, and no provider credential. Keep exactly
+        # the first source and its original runtime guidance for this replay.
+        config = (checkout / "L10N.md").read_text().replace(", 'z/source.txt': 'z/de.txt'", "")
+        (checkout / "L10N.md").write_text(config + "\nRuntime guidance only\n")
+        self.command(checkout, "python3", str(CHECKPOINT), "restore")
+        before = len(self.calls)
+        result = json.loads(self.translate(checkout).stdout)
+        self.assertEqual(result["translated_units"], 0)
+        self.assertEqual(result["cached_units"], 6)
+        self.assertEqual(len(self.calls), before)
+        self.assertEqual((checkout / "de.txt").read_text(), record["output"])
+        # Restoration is memory only: normal manual-edit protection still applies.
+        (checkout / "de.txt").write_text("Human edit\n")
+        (checkout / "source.txt").write_text("Changed source\n")
+        rejected = self.translate(checkout, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("manual changes and stale inputs", rejected.stderr)
+        self.assertEqual((checkout / "de.txt").read_text(), "Human edit\n")
+
+    def test_checkpoint_publication_failure_stops_before_next_file(self):
+        self.write("z/source.txt", "Hello again\n")
+        self.write("L10N.md", "---\nsources: {'source.txt': 'de.txt', 'z/source.txt': 'z/de.txt'}\ntargets: [de]\n---\n")
+        self.git("add", ".")
+        self.commit("add publication failure fixture")
+        self.git("push", "--quiet", "origin", "main")
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.command(self.root, "git", "--git-dir", str(self.remote), "config", "core.hooksPath", str(hook.parent))
+        checkout = self.fresh_checkout()
+        before = len(self.calls)
+        result = self.command(checkout, "l10n", "translate", "--checkpoint", str(CHECKPOINT),
+                              env=dict(self.env, L10N_API_KEY="fixture-not-a-secret"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("file checkpoint failed", result.stderr)
+        self.assertEqual(len(self.calls), before + 1)
+        self.assertFalse((checkout / ".10n").exists())
+        self.assertEqual((checkout / "de.txt").read_text(), self.source.replace("Hello", "Before"))
+        # A repository validator rejecting a candidate must not checkpoint it.
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        config = checkout / "L10N.md"
+        config.write_text(config.read_text().replace("targets: [de]", "targets: [de]\nretries: 0\nvalidation: ['false']"))
+        invalid = self.command(checkout, "l10n", "translate", "--checkpoint", str(CHECKPOINT),
+                               env=dict(self.env, L10N_API_KEY="fixture-not-a-secret"), check=False)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("repository validation command rejected", invalid.stderr)
+        self.assertEqual(self.command(checkout, "git", "ls-remote", "origin", "refs/heads/l10n/translations-checkpoints").stdout, "")
+
+    def test_concurrent_checkpoints_append_without_clobbering_same_input(self):
+        record = {
+            "lock": json.loads(self.lock),
+            "output": self.source.replace("Hello", "Hallo"),
+            "units": {p.stem: json.loads(p.read_text()) for p in (self.work / ".l10n/cache").glob("*.json")},
+        }
+        alternative = json.loads(json.dumps(record))
+        alternative["output"] = self.source.replace("Hello", "Guten Tag")
+        alternative["lock"]["output_hash"] = hashlib.sha256(alternative["output"].encode()).hexdigest()
+        alternative["units"] = {key: value.replace("Hallo", "Guten Tag") for key, value in record["units"].items()}
+        checkouts, processes = [], []
+        barrier = self.root / "barrier"
+        barrier.mkdir()
+        for index, payload in enumerate((record, alternative)):
+            checkout = self.root / f"writer-{index}"
+            self.command(self.root, "git", "clone", "--quiet", "--branch", "main", self.remote.as_uri(), str(checkout))
+            hooks = checkout / ".git/hooks"
+            hook = hooks / "pre-push"
+            hook.write_text(
+                "#!/usr/bin/env python3\nimport os, pathlib, time\n"
+                f"barrier = pathlib.Path({str(barrier)!r})\n"
+                "(barrier / os.environ['WRITER']).touch()\n"
+                "deadline = time.monotonic() + 15\n"
+                "while len(list(barrier.iterdir())) < 2:\n"
+                "    if time.monotonic() > deadline: raise SystemExit(1)\n"
+                "    time.sleep(0.01)\n"
+            )
+            hook.chmod(0o755)
+            self.command(checkout, "git", "config", "core.hooksPath", str(hooks))
+            process = subprocess.Popen(["python3", str(CHECKPOINT)], cwd=checkout,
+                                       env=dict(self.env, WRITER=str(index)), stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            processes.append(process)
+            checkouts.append(checkout)
+            process.stdin.write(json.dumps(payload).encode())
+            process.stdin.close()
+            process.stdin = None
+        try:
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=25)
+                self.assertEqual(process.returncode, 0, (stdout + stderr).decode())
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+        checkout = checkouts[0]
+        self.command(checkout, "git", "fetch", "origin",
+                     "+refs/heads/l10n/translations-checkpoints:refs/l10n/checkpoints")
+        paths = self.command(checkout, "git", "ls-tree", "-r", "--name-only", "refs/l10n/checkpoints").stdout.splitlines()
+        self.assertEqual(len(paths), 2)
+        outputs = {json.loads(self.command(checkout, "git", "show", f"refs/l10n/checkpoints:{path}").stdout)["output"] for path in paths}
+        self.assertEqual(outputs, {record["output"], alternative["output"]})
+        self.assertEqual(self.command(checkout, "git", "rev-list", "--count", "refs/l10n/checkpoints").stdout.strip(), "2")
+        record["lock"]["translated_at"] = "a later generation"
+        replay = subprocess.run(["python3", str(CHECKPOINT)], cwd=checkout, env=self.env,
+                                input=json.dumps(record), text=True, capture_output=True)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(self.command(checkout, "git", "rev-parse", "refs/l10n/checkpoints").stdout.strip(),
+                         self.command(checkout, "git", "ls-remote", "origin", "refs/heads/l10n/translations-checkpoints").stdout.split()[0])
+        self.assertEqual(self.command(checkout, "git", "rev-list", "--count", "refs/l10n/checkpoints").stdout.strip(), "2")
+        self.assertEqual(self.command(checkout, "git", "status", "--porcelain").stdout, "")
 
     def test_rejects_changed_lock_ownership(self):
         self.git("switch", "--quiet", "l10n/translations")

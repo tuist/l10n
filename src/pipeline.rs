@@ -63,6 +63,7 @@ pub fn translate(
     plan: &[Item],
     remote_cache: bool,
     locale_filter: Option<&str>,
+    checkpoint: Option<&Path>,
 ) -> Result<Summary> {
     let existing_locks = locks::all(root)?;
     for item in plan {
@@ -219,7 +220,7 @@ pub fn translate(
                     feedback = Some(format!("{error:#}"));
                     translated.fill(None);
                     eprintln!(
-                        "Retrying {} after validation/provider failure ({}/{})",
+                        "Retrying {} after validation/provider failure ({}/{}): {error:#}",
                         item.output,
                         attempt + 1,
                         item.retries
@@ -236,6 +237,30 @@ pub fn translate(
             cache.put(key, text.as_deref().unwrap())?;
         }
         let entry = Lock::new(item, tree, &output, &source, root)?;
+        if let Some(program) = checkpoint {
+            use std::io::Write;
+            let units = keys
+                .iter()
+                .zip(&translated)
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let record = serde_json::json!({"lock": entry, "output": output, "units": units});
+            let mut child = Command::new(program)
+                .current_dir(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .context("could not start file checkpoint program")?;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&serde_json::to_vec(&record)?)?;
+            ensure!(
+                child.wait()?.success(),
+                "file checkpoint failed for {}",
+                item.output
+            );
+        }
         if current.as_deref() != Some(output.as_bytes()) {
             summary.changed.push(item.output.clone());
             pending.push((item.output.clone(), Some(output.into_bytes())));
