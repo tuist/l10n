@@ -51,6 +51,14 @@ class ReleaseTests(unittest.TestCase):
         return dict(line.split("=", 1) for line in output.splitlines())
 
     def test_initial_release_and_notes(self):
+        # Git prepends its exec path, which can select a mise shim instead of
+        # the configured git-cliff binary on PATH in a temporary repository.
+        git_exec = self.root / "git-exec"
+        git_exec.mkdir()
+        shim = git_exec / "git-cliff"
+        shim.write_text("#!/usr/bin/env bash\necho 'unconfigured git-cliff shim' >&2\nexit 17\n")
+        shim.chmod(0o755)
+        self.env["GIT_EXEC_PATH"] = str(git_exec)
         self.commit("feat: translate repositories")
         result = self.detect()
         self.assertEqual(result["should-release"], "true")

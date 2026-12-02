@@ -6,9 +6,9 @@ cliff() {
   if [[ -n "$latest_version" ]]; then
     # Bind git-cliff's previous release to the same tag as the commit range.
     # Its timestamp ordering otherwise picks the wrong tag when dates tie.
-    git cliff --config cliff.toml --repository . \
+    git-cliff --config cliff.toml --repository . \
       --ignore-tags "^(${older_tags//./\\.})$" "$@" -- "${latest_version}..HEAD"
   else
-    git cliff --config cliff.toml --repository . "$@"
+    git-cliff --config cliff.toml --repository . "$@"
   fi
 }
