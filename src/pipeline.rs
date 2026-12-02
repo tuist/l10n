@@ -187,10 +187,18 @@ pub fn translate(
                         .collect::<Vec<_>>();
                     let output = provider.translate(item, &units, feedback.as_deref())?;
                     summary.translated_units += output.len();
+                    let mut invalid = None;
                     for (index, text) in missing[start..end].iter().zip(output) {
-                        // Reject invalid pieces before spending calls on later batches.
-                        doc.validate_unit(*index, &text)?;
-                        translated[*index] = Some(text);
+                        // Keep valid pieces on both sides of a rejection for the next attempt.
+                        match doc.validate_unit(*index, &text) {
+                            Ok(()) => translated[*index] = Some(text),
+                            Err(error) => {
+                                invalid.get_or_insert(error);
+                            }
+                        }
+                    }
+                    if let Some(error) = invalid {
+                        return Err(error);
                     }
                     start = end;
                 }
@@ -201,11 +209,20 @@ pub fn translate(
                 // Revalidate cached pieces too; assembly and repository validation
                 // still run before any unit, output, lock or checkpoint is persisted.
                 for (index, value) in values.iter().enumerate() {
-                    doc.validate_unit(index, value)?;
+                    if let Err(error) = doc.validate_unit(index, value) {
+                        translated[index] = None;
+                        return Err(error);
+                    }
                 }
-                let rendered = doc.render(&values)?;
-                validate_command(root, item, &rendered)?;
-                Ok(rendered)
+                let rendered = doc.render(&values).and_then(|rendered| {
+                    validate_command(root, item, &rendered)?;
+                    Ok(rendered)
+                });
+                // A whole-file rejection cannot identify which pieces need repair.
+                if rendered.is_err() {
+                    translated.fill(None);
+                }
+                rendered
             })();
             match result {
                 Ok(output) => {
@@ -214,7 +231,6 @@ pub fn translate(
                 }
                 Err(error) if attempt < item.retries => {
                     feedback = Some(format!("{error:#}"));
-                    translated.fill(None);
                     eprintln!(
                         "Retrying {} after validation/provider failure ({}/{}): {error:#}",
                         item.output,

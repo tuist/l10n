@@ -316,35 +316,60 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
     write(
         root.path(),
         "L10N.md",
-        "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 1\n---\n",
+        "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 2\n---\n",
     );
     write(
         root.path(),
         "source.json",
-        r#"{"a":"Stable","message":"Hello {name}"}"#,
+        r#"{"a":"Hello first","message":"Hello {name}","middle":"world","z":"Read"}"#,
     );
     write(root.path(), "de.json", "previous translation\n");
-    let provider = Provider::new(|units, index| {
-        if index == 0 {
-            units
-                .iter()
-                .map(|text| text.replace("Hello {name}", "Hallo"))
-                .collect()
-        } else {
-            german(units, index)
-        }
+    let retry_root = root.path().to_path_buf();
+    let provider = Provider::new(move |units, index| {
+        assert_eq!(
+            fs::read_to_string(retry_root.join("de.json")).unwrap(),
+            "previous translation\n"
+        );
+        assert!(!retry_root.join(".10n/source.json/de.lock").exists());
+        assert!(!retry_root.join(".l10n/cache").exists());
+        german(units, index)
+            .into_iter()
+            .map(|text| match (index, text.as_str()) {
+                (0, "Hallo {name}") => "Hallo".into(),
+                (0 | 1, "Lesen") => String::new(),
+                _ => text,
+            })
+            .collect()
     });
     let recovered = run(root.path(), Some(&provider), &["translate"]);
     assert!(String::from_utf8_lossy(&recovered.stderr).contains("invalid translation unit 2"));
     assert!(String::from_utf8_lossy(&recovered.stderr)
         .contains("translation changed placeholders, code, or URLs"));
-    success(recovered);
-    assert_eq!(provider.count(), 2);
-    assert!(
-        provider.requests.lock().unwrap()[1]["messages"][2]["content"]
-            .as_str()
-            .unwrap()
-            .contains("placeholders")
+    assert_eq!(success(recovered)["translated_units"], 7);
+    assert_eq!(provider.count(), 3);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(
+            requests[1]["messages"][1]["content"].as_str().unwrap()
+        )
+        .unwrap(),
+        ["Hello {name}", "Read"]
+    );
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(
+            requests[2]["messages"][1]["content"].as_str().unwrap()
+        )
+        .unwrap(),
+        ["Read"]
+    );
+    assert!(requests[1]["messages"][2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("placeholders"));
+    drop(requests);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(root.path().join("de.json")).unwrap()).unwrap(),
+        json!({"a":"Hallo first","message":"Hallo {name}","middle":"Welt","z":"Lesen"})
     );
     let before = fs::read(root.path().join("de.json")).unwrap();
     let state = fs::read(root.path().join(".10n/source.json/de.lock")).unwrap();
@@ -411,7 +436,10 @@ fn struo_cache_replays_validated_translations_without_provider_credentials() {
     write(
         root.path(),
         "L10N.md",
-        "---\nsources: {'source.txt': 'de.txt'}\ntargets: [de]\n---\n",
+        &format!(
+            "---\nmodel: cache-replay-{}\nsources: {{'source.txt': 'de.txt'}}\ntargets: [de]\n---\n",
+            root.path().file_name().unwrap().to_string_lossy()
+        ),
     );
     write(root.path(), "source.txt", "Hello {name}\n");
     let provider = Provider::new(german);
@@ -455,6 +483,24 @@ fn custom_validator_sees_real_path_and_restores_existing_file_on_failure() {
         "original"
     );
     assert!(!root.path().join(".10n/source.custom/de.lock").exists());
+
+    write(root.path(),"L10N.md","---\nsources: {'source.custom': 'de.custom'}\ntargets: [de]\nvalidation: [sh, -c, 'grep -qx \"Guten Tag\" \"$L10N_OUTPUT\"']\nretries: 1\n---\n");
+    let retry_root = root.path().to_path_buf();
+    let repaired = Provider::new(move |_, index| {
+        assert_eq!(
+            fs::read_to_string(retry_root.join("de.custom")).unwrap(),
+            "original"
+        );
+        assert!(!retry_root.join(".10n/source.custom/de.lock").exists());
+        assert!(!retry_root.join(".l10n/cache").exists());
+        vec![if index == 0 { "Hallo" } else { "Guten Tag" }.into()]
+    });
+    success(run(root.path(), Some(&repaired), &["translate"]));
+    assert_eq!(repaired.count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.custom")).unwrap(),
+        "Guten Tag"
+    );
 }
 
 #[test]
@@ -1062,10 +1108,15 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
     write(root.path(), "source.pot", &changed);
     for corruption in [
         "context",
+        "msgid",
+        "msgid_plural",
         "plural-token",
         "plural-count",
         "header",
         "comment",
+        "tcomment",
+        "occurrences",
+        "entry-count",
         "fuzzy",
     ] {
         let invalid = Provider::new(move |units, index| {
@@ -1074,7 +1125,11 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
                 let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
                 let entry = &mut catalog.entries[0];
                 match corruption {
-                    "context" => entry.msgctxt = Some("wrong".into()),
+                    "context" => entry.msgctxt = Some("diagnostic-private-value".into()),
+                    "msgid" => entry.msgid = "diagnostic-private-value".into(),
+                    "msgid_plural" if entry.msgid_plural.is_some() => {
+                        entry.msgid_plural = Some("diagnostic-private-value".into())
+                    }
                     "plural-token" if entry.msgid_plural.is_some() => {
                         entry.msgstr_plural[1] = "Lost placeholder".into()
                     }
@@ -1084,7 +1139,10 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
                     "header" if entry.msgid_plural.is_some() => {
                         catalog.metadata.insert("Language".into(), "fr".into());
                     }
-                    "comment" => entry.comment = Some("changed".into()),
+                    "comment" => entry.comment = Some("diagnostic-private-value".into()),
+                    "tcomment" => entry.tcomment = Some("diagnostic-private-value".into()),
+                    "occurrences" => entry.occurrences.clear(),
+                    "entry-count" => catalog.entries.clear(),
                     "fuzzy" => entry.flags.push("fuzzy".into()),
                     _ => {}
                 }
@@ -1092,12 +1150,26 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
             }
             translated
         });
-        assert!(
-            !run(root.path(), Some(&invalid), &["translate"])
-                .status
-                .success(),
-            "accepted {corruption}"
-        );
+        let rejected = run(root.path(), Some(&invalid), &["translate"]);
+        assert!(!rejected.status.success(), "accepted {corruption}");
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        let field = match corruption {
+            "context" => Some("msgctxt"),
+            "msgid" | "msgid_plural" | "comment" | "tcomment" | "occurrences" => Some(corruption),
+            _ => None,
+        };
+        if let Some(field) = field {
+            assert!(
+                stderr.contains(&format!("gettext entry 1 field {field} changed")),
+                "{stderr}"
+            );
+        } else if corruption == "entry-count" {
+            assert!(
+                stderr.contains("gettext active entry count changed"),
+                "{stderr}"
+            );
+        }
+        assert!(!stderr.contains("diagnostic-private-value"), "{stderr}");
         assert_eq!(
             fs::read_to_string(root.path().join("de.po")).unwrap(),
             baseline

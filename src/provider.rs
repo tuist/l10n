@@ -68,7 +68,7 @@ impl Provider {
             json!({"role":"user","content":serde_json::to_string(units)?}),
         ];
         if let Some(error) = feedback {
-            messages.push(json!({"role":"user","content":format!("The previous candidate failed validation: {error}. Correct the translation and return the complete JSON array.")}));
+            messages.push(json!({"role":"user","content":format!("The previous candidate failed validation: {error}. Correct the supplied inputs and return their complete JSON array; already validated inputs may have been omitted and positions may differ from the previous request.")}));
         }
         let mut payload = json!({"model":item.model,"messages":messages});
         if self.structured_output {

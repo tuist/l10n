@@ -549,32 +549,36 @@ fn po_string(catalog: &rspolib::POFile) -> String {
 fn validate_po(source: &str, output: &str) -> Result<()> {
     let source = rspolib::pofile(source)?;
     let target = rspolib::pofile(output).context("invalid translated PO catalog")?;
-    let identity = |e: &rspolib::POEntry| {
-        (
-            e.msgctxt.clone(),
-            e.msgid.clone(),
-            e.msgid_plural.clone(),
-            e.comment.clone(),
-            e.tcomment.clone(),
-            e.occurrences.clone(),
-        )
-    };
     let original = source
         .entries
         .iter()
         .filter(|e| !e.obsolete)
-        .map(&identity)
         .collect::<Vec<_>>();
     let translated = target
         .entries
         .iter()
         .filter(|e| !e.obsolete)
-        .map(&identity)
         .collect::<Vec<_>>();
     ensure!(
-        original == translated,
-        "gettext source keys, contexts or plural IDs changed"
+        original.len() == translated.len(),
+        "gettext active entry count changed"
     );
+    for (index, (source, target)) in original.iter().zip(&translated).enumerate() {
+        for (field, unchanged) in [
+            ("msgctxt", source.msgctxt == target.msgctxt),
+            ("msgid", source.msgid == target.msgid),
+            ("msgid_plural", source.msgid_plural == target.msgid_plural),
+            ("comment", source.comment == target.comment),
+            ("tcomment", source.tcomment == target.tcomment),
+            ("occurrences", source.occurrences == target.occurrences),
+        ] {
+            ensure!(
+                unchanged,
+                "gettext entry {} field {field} changed",
+                index + 1
+            );
+        }
+    }
     let nplurals = target
         .metadata
         .get("Plural-Forms")
