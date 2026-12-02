@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MISE_AUTO_INSTALL: "false"
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+  MISE_NOT_FOUND_AUTO_INSTALL: "false"
+  MISE_EXEC_AUTO_INSTALL: "false"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Fork PRs get no remote-cache write credential; never use
+      # pull_request_target to execute untrusted Rust or build scripts.
+      STRUO_CACHE_PROVIDER: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'tuist' || 'local' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
+        with:
+          version: "2026.11.16"
+          install_args: "rust github:tuist/struo python git-cliff"
+      - name: Test release selection offline
+        run: python3 scripts/test-release.py
+      - name: Test consumer action installer offline
+        run: python3 tests/action_install.py
+      - run: rustup component add rustfmt clippy
+      - name: Select Tuist cache when available
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        run: scripts/select-cache.sh
+      - run: mise run check
+      - name: Build the native Rust graph
+        run: mise run build
+      - name: Test the native Rust graph
+        run: mise run test
+      - name: Verify Cargo integration compatibility
+        run: cargo test --locked

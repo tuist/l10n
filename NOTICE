@@ -1,0 +1,9 @@
+The translation pipeline and lockfile contract are adapted from Glossia:
+https://github.com/glossia/glossia
+Copyright © 2026 Pedro Piñera Buendía.
+
+tests/fixtures/glossia.lock.json is an unmodified lockfile fixture from Glossia
+revision ce9af6d21c395a385a6d3c082e72aca99ce95ebc, provided under the Apache
+License, Version 2.0. See LICENSE-APACHE for its terms.
+
+The standalone Rust implementation is covered by this repository's MIT license.

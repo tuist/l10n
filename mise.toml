@@ -1,0 +1,29 @@
+[tools]
+rust = "1.93.0"
+"github:tuist/struo" = "1.0.0"
+git-cliff = "2.14.2"
+python = "3.14.10"
+
+[tasks.build]
+description = "Build the CLI through Struo's Rust graph"
+run = "scripts/build.sh"
+
+[tasks.test]
+description = "Run Rust unit and integration tests through Struo"
+run = "scripts/test.sh"
+
+[tasks.check]
+description = "Check formatting and all Cargo targets"
+run = ["cargo fmt --all -- --check", "cargo clippy --locked --all-targets -- -D warnings"]
+
+[tasks."release:detect"]
+run = "scripts/release/detect.sh"
+
+[tasks."release:notes"]
+run = "scripts/release/notes.sh"
+
+[tasks."release:package"]
+run = "scripts/release/package.sh"
+
+[tasks."release:publish"]
+run = "scripts/release/publish.sh"

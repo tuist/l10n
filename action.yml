@@ -1,0 +1,75 @@
+name: Translate repository
+description: Translate changed content with l10n and maintain one translation pull request
+inputs:
+  api-key:
+    description: OpenAI-compatible translation provider API key
+    required: true
+  api-url:
+    description: OpenAI-compatible API base URL
+    default: https://api.openai.com/v1
+  version:
+    description: l10n release version (latest resolves the latest release)
+    default: latest
+  struo-version:
+    description: Struo release used for translation caching
+    default: 1.0.0
+  token:
+    description: GitHub token with contents and pull-requests write permission
+    default: ${{ github.token }}
+  cache:
+    description: Use Struo's configured cache; configure Tuist in the caller's struo.toml
+    default: 'true'
+  branch:
+    description: Dedicated automation branch; do not edit it manually
+    default: l10n/translations
+outputs:
+  pull-request-url:
+    description: Translation pull request URL
+    value: ${{ steps.pr.outputs.pull-request-url }}
+runs:
+  using: composite
+  steps:
+    - name: Install l10n and Struo
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        L10N_INSTALL_VERSION: ${{ inputs.version }}
+        STRUO_INSTALL_VERSION: ${{ inputs.struo-version }}
+        L10N_USE_CACHE: ${{ inputs.cache }}
+      run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+    - name: Translate changed content
+      id: translate
+      shell: bash
+      env:
+        L10N_API_KEY: ${{ inputs.api-key }}
+        L10N_API_URL: ${{ inputs.api-url }}
+        L10N_USE_CACHE: ${{ inputs.cache }}
+      run: |
+        args=()
+        if [[ "$L10N_USE_CACHE" == true ]]; then args+=(--cache); fi
+        l10n translate "${args[@]}"
+        # Use a random delimiter because these paths come from repository config.
+        delimiter="L10N_PATHS_$(openssl rand -hex 16)"
+        {
+          echo "paths<<$delimiter"
+          jq -r '.changed[]' .l10n/report.json
+          # Keep this input nonempty on a no-op: an empty add-paths stages everything.
+          echo '.glossia/**/*.lock'
+          echo "$delimiter"
+        } >> "$GITHUB_OUTPUT"
+    # Always run: create-pull-request also closes an obsolete PR when the tree matches main.
+    - name: Create or update translation pull request
+      id: pr
+      uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+      with:
+        token: ${{ inputs.token }}
+        branch: ${{ inputs.branch }}
+        delete-branch: true
+        add-paths: ${{ steps.translate.outputs.paths }}
+        commit-message: 'chore(l10n): update translations'
+        title: 'chore(l10n): update translations'
+        body: |
+          Translations generated from the current base branch using L10N.md.
+
+          Review the language changes and merge this PR to record the updated per-source translation locks.
+          This branch is maintained by l10n; make terminology and voice corrections in L10N.md or L10N/<locale>.md.

@@ -1,0 +1,13 @@
+# scripts/prepare-graph.py resolves Cargo's locked dependencies and emits native
+# cargo_dependencies/rust_binary/rust_test targets here, never a cargo build action.
+# The build/test helpers remove the generated block when they finish.
+[workspace]
+include = ["struo.toml"]
+
+[infrastructure.cache]
+provider = "tuist"
+
+[infrastructures.tuist]
+kind = "tuist"
+account = "tuist"
+project = "l10n"

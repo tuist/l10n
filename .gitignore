@@ -1,0 +1,8 @@
+/target/
+/.struo/
+/.struo-rust/
+/dist/
+/release-notes.md
+.l10n/cache/
+.l10n/report.json
+.DS_Store

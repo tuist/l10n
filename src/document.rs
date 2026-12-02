@@ -1,0 +1,558 @@
+use anyhow::{bail, ensure, Context, Result};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use regex::Regex;
+use serde_json::Value;
+use std::{collections::BTreeMap, ops::Range, path::Path};
+
+enum Content {
+    Ranges {
+        source: String,
+        ranges: Vec<Range<usize>>,
+    },
+    Json(Value),
+    Yaml(serde_yaml::Value),
+    Po {
+        catalog: Box<rspolib::POFile>,
+        missing: Vec<usize>,
+    },
+    Whole,
+}
+
+pub struct Document {
+    content: Content,
+    pub units: Vec<String>,
+    format: String,
+    original: String,
+}
+
+impl Document {
+    pub fn parse(
+        source: &str,
+        path: &str,
+        frontmatter: &str,
+        custom_validation: bool,
+    ) -> Result<Self> {
+        let format = Path::new(path)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let mut units = Vec::new();
+        let content = match format.as_str() {
+            "json" => {
+                let value = serde_json::from_str(source).context("invalid source JSON")?;
+                collect_json(&value, &mut units);
+                Content::Json(value)
+            }
+            "yaml" | "yml" => {
+                let value = serde_yaml::from_str(source).context("invalid source YAML")?;
+                collect_yaml(&value, &mut units);
+                Content::Yaml(value)
+            }
+            "md" | "markdown" => {
+                let (header, body, nimble) = markdown_parts(source)?;
+                let offset = header.len();
+                let mut ranges = Vec::new();
+                if frontmatter == "translate" && !header.is_empty() {
+                    if nimble {
+                        ranges.extend(nimble_ranges(header)?);
+                    } else {
+                        // Frontmatter is a separate YAML document and validated before publication.
+                        let first = header.find('\n').unwrap() + 1;
+                        let end = header[..header.len().saturating_sub(1)]
+                            .rfind("---")
+                            .context("missing frontmatter delimiter")?;
+                        ranges.push(first..end);
+                    }
+                }
+                let mut code = false;
+                let mut autolink = false;
+                for (event, range) in Parser::new_ext(
+                    body,
+                    Options::ENABLE_TABLES
+                        | Options::ENABLE_STRIKETHROUGH
+                        | Options::ENABLE_FOOTNOTES,
+                )
+                .into_offset_iter()
+                {
+                    match event {
+                        Event::Start(Tag::CodeBlock(_)) => code = true,
+                        Event::End(TagEnd::CodeBlock) => code = false,
+                        Event::Start(Tag::Link { link_type, .. }) => {
+                            autolink = matches!(
+                                link_type,
+                                pulldown_cmark::LinkType::Autolink
+                                    | pulldown_cmark::LinkType::Email
+                            )
+                        }
+                        Event::End(TagEnd::Link) => autolink = false,
+                        Event::Text(_)
+                            if !code && !autolink && !body[range.clone()].trim().is_empty() =>
+                        {
+                            ranges.push(range.start + offset..range.end + offset)
+                        }
+                        _ => {}
+                    }
+                }
+                ranges.sort_by_key(|r| r.start);
+                units.extend(ranges.iter().map(|r| source[r.clone()].to_owned()));
+                Content::Ranges {
+                    source: source.into(),
+                    ranges,
+                }
+            }
+            "txt" | "text" => {
+                let mut ranges = Vec::new();
+                let mut offset = 0;
+                for part in source.split_inclusive('\n') {
+                    let text = part.trim_end_matches(['\n', '\r']);
+                    if !text.trim().is_empty() {
+                        ranges.push(offset..offset + text.len());
+                        units.push(text.into());
+                    }
+                    offset += part.len();
+                }
+                Content::Ranges {
+                    source: source.into(),
+                    ranges,
+                }
+            }
+            ext if custom_validation || matches!(ext, "po" | "pot" | "strings" | "xml") => {
+                units.push(source.into());
+                Content::Whole
+            }
+            _ => bail!("no built-in adapter for .{format}; declare validation argv in L10N.md"),
+        };
+        Ok(Self {
+            content,
+            units,
+            format,
+            original: source.into(),
+        })
+    }
+
+    pub fn reuse_po(&mut self, output: &str, stored: &BTreeMap<String, String>) -> Result<()> {
+        let current = crate::locks::po_units(&self.original)?;
+        // A changed header may change plural rules or other catalog-wide semantics.
+        if stored.get("header") != current.get("header") {
+            return Ok(());
+        }
+        let mut catalog = rspolib::pofile(self.original.as_str())?;
+        let previous = rspolib::pofile(output)?;
+        let mut missing = Vec::new();
+        for (index, entry) in catalog.entries.iter_mut().enumerate() {
+            if entry.obsolete || entry.msgid.is_empty() {
+                continue;
+            }
+            let key = crate::locks::po_key(entry);
+            let old = previous
+                .entries
+                .iter()
+                .find(|e| !e.obsolete && crate::locks::po_key(e) == key);
+            if let Some(old) = old.filter(|e| {
+                stored.get(&key) == current.get(&key)
+                    && !e.fuzzy()
+                    && if e.msgid_plural.is_some() {
+                        !e.msgstr_plural.is_empty()
+                            && e.msgstr_plural.iter().all(|s| !s.trim().is_empty())
+                    } else {
+                        e.msgstr.as_ref().is_some_and(|s| !s.trim().is_empty())
+                    }
+            }) {
+                entry.msgstr = old.msgstr.clone();
+                entry.msgstr_plural = old.msgstr_plural.clone();
+                entry.flags.retain(|f| f != "fuzzy");
+            } else {
+                missing.push(index);
+            }
+        }
+        catalog.metadata = previous.metadata;
+        let mut subset = catalog.clone();
+        subset.entries = missing
+            .iter()
+            .map(|i| catalog.entries[*i].clone())
+            .collect();
+        self.units = if missing.is_empty() {
+            vec![]
+        } else {
+            vec![subset.to_string()]
+        };
+        self.content = Content::Po {
+            catalog: Box::new(catalog),
+            missing,
+        };
+        Ok(())
+    }
+
+    pub fn render(&self, translations: &[String]) -> Result<String> {
+        ensure!(
+            translations.len() == self.units.len(),
+            "translation count mismatch"
+        );
+        let mut values = translations.iter();
+        let output = match &self.content {
+            Content::Po { catalog, missing } => {
+                let mut catalog = catalog.as_ref().clone();
+                if !missing.is_empty() {
+                    let subset = rspolib::pofile(translations[0].as_str())?;
+                    let mut source_subset = catalog.clone();
+                    source_subset.entries = missing
+                        .iter()
+                        .map(|i| catalog.entries[*i].clone())
+                        .collect();
+                    validate_po(&source_subset.to_string(), &translations[0])?;
+                    for (index, translated) in missing
+                        .iter()
+                        .zip(subset.entries.iter().filter(|e| !e.obsolete))
+                    {
+                        catalog.entries[*index].msgstr = translated.msgstr.clone();
+                        catalog.entries[*index].msgstr_plural = translated.msgstr_plural.clone();
+                        catalog.entries[*index].flags.retain(|f| f != "fuzzy");
+                    }
+                }
+                catalog.to_string()
+            }
+            Content::Whole => translations[0].clone(),
+            Content::Ranges { source, ranges } => {
+                let mut output = source.clone();
+                for (range, value) in ranges.iter().zip(translations).rev() {
+                    output.replace_range(range.clone(), value);
+                }
+                output
+            }
+            Content::Json(source) => {
+                let mut value = source.clone();
+                replace_json(&mut value, &mut values);
+                format!("{}\n", serde_json::to_string_pretty(&value)?)
+            }
+            Content::Yaml(source) => {
+                let mut value = source.clone();
+                replace_yaml(&mut value, &mut values);
+                serde_yaml::to_string(&value)?
+            }
+        };
+        self.validate(&output)?;
+        Ok(output)
+    }
+
+    pub fn validate(&self, output: &str) -> Result<()> {
+        match self.format.as_str() {
+            "md" | "markdown" => {
+                let (header, body, nimble) = markdown_parts(&self.original)?;
+                let (translated_header, translated_body, translated_nimble) =
+                    markdown_parts(output)?;
+                let structure = |text: &str| {
+                    Parser::new_ext(
+                        text,
+                        Options::ENABLE_TABLES
+                            | Options::ENABLE_STRIKETHROUGH
+                            | Options::ENABLE_FOOTNOTES,
+                    )
+                    .filter_map(|event| match event {
+                        Event::Text(_) => None,
+                        other => Some(format!("{other:?}")),
+                    })
+                    .collect::<Vec<_>>()
+                };
+                ensure!(
+                    structure(body) == structure(translated_body),
+                    "translation changed Markdown structure, code, or markup"
+                );
+                if !header.is_empty() {
+                    ensure!(!translated_header.is_empty(), "frontmatter was dropped");
+                    ensure!(nimble == translated_nimble, "frontmatter format changed");
+                    if nimble {
+                        let mask = |text: &str| -> Result<String> {
+                            let mut output = text.to_owned();
+                            for range in nimble_ranges(text)?.into_iter().rev() {
+                                output.replace_range(range, "\"\"");
+                            }
+                            Ok(output)
+                        };
+                        ensure!(
+                            mask(header)? == mask(translated_header)?,
+                            "NimblePublisher metadata syntax or identifiers changed"
+                        );
+                    } else {
+                        fn frontmatter_body(text: &str) -> &str {
+                            &text[text.find('\n').unwrap() + 1..text.rfind("---").unwrap()]
+                        }
+                        if serde_json::from_str::<Value>(frontmatter_body(header)).is_ok() {
+                            serde_json::from_str::<Value>(frontmatter_body(translated_header))
+                                .context("JSON frontmatter must remain JSON")?;
+                        }
+                        let source = crate::config::split_frontmatter(&self.original)?.0;
+                        let target = crate::config::split_frontmatter(output)?.0;
+                        ensure!(
+                            yaml_shape(&source) == yaml_shape(&target),
+                            "frontmatter keys or non-string values changed"
+                        );
+                    }
+                }
+            }
+            "po" | "pot" => validate_po(&self.original, output)?,
+            "strings" => {
+                let source = apple_entries(&self.original)?;
+                let target = apple_entries(output)?;
+                ensure!(
+                    source.keys().eq(target.keys()),
+                    "Apple resource keys changed"
+                );
+                for (key, text) in source {
+                    validate_tokens(&text, &target[&key])?;
+                }
+            }
+            "xml" => {
+                let source = roxmltree::Document::parse(&self.original)?;
+                let target =
+                    roxmltree::Document::parse(output).context("invalid translated XML")?;
+                let shape = |doc: &roxmltree::Document<'_>| {
+                    doc.descendants()
+                        .filter(|n| n.is_element())
+                        .map(|n| {
+                            (
+                                n.ancestors().count(),
+                                n.tag_name().namespace().map(str::to_owned),
+                                n.tag_name().name().to_owned(),
+                                n.attributes()
+                                    .map(|a| (a.name().to_owned(), a.value().to_owned()))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                ensure!(
+                    shape(&source) == shape(&target),
+                    "XML elements or resource attributes changed"
+                );
+                for (a, b) in source
+                    .descendants()
+                    .filter(|n| n.is_element())
+                    .zip(target.descendants().filter(|n| n.is_element()))
+                {
+                    if a.attribute("translatable") == Some("false") {
+                        ensure!(
+                            self.original[a.range()] == output[b.range()],
+                            "non-translatable XML value changed"
+                        );
+                    }
+                    if a.tag_name().name() == "string" || a.tag_name().name() == "item" {
+                        let text = |node: roxmltree::Node<'_, '_>| {
+                            node.descendants()
+                                .filter(|n| n.is_text())
+                                .filter_map(|n| n.text())
+                                .collect::<String>()
+                        };
+                        validate_tokens(&text(a), &text(b))?;
+                    }
+                }
+                validate_tokens(&self.original, output)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn markdown_parts(text: &str) -> Result<(&str, &str, bool)> {
+    if text.starts_with("%{") {
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            if line.trim_end() == "---" {
+                ensure!(
+                    text[..offset].trim_end().ends_with('}'),
+                    "invalid NimblePublisher frontmatter boundary"
+                );
+                let end = offset + line.len();
+                return Ok((&text[..end], &text[end..], true));
+            }
+            offset += line.len();
+        }
+        bail!("unterminated NimblePublisher frontmatter");
+    }
+    let (_, header, body) = crate::config::split_frontmatter(text)?;
+    Ok((header, body, false))
+}
+
+fn nimble_ranges(header: &str) -> Result<Vec<Range<usize>>> {
+    let literal = Regex::new(r#"(?s)"(?:\\.|[^"\\])*""#)?;
+    let field = Regex::new(r"([a-zA-Z_][a-zA-Z_0-9]*):\s*$")?;
+    let mut ranges = Vec::new();
+    for text in literal.find_iter(header) {
+        if let Some(key) = field.captures(&header[..text.start()]) {
+            if matches!(
+                &key[1],
+                "title"
+                    | "summary"
+                    | "description"
+                    | "details"
+                    | "alt"
+                    | "label"
+                    | "caption"
+                    | "placeholder"
+                    | "hero_cta_text"
+            ) {
+                // Parse literals as data. No Elixir evaluation or model-generated expressions.
+                serde_json::from_str::<String>(text.as_str())
+                    .context("unsupported NimblePublisher string escape")?;
+                ranges.push(text.range());
+            }
+        }
+    }
+    Ok(ranges)
+}
+
+fn collect_json(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|v| collect_json(v, out)),
+        Value::Object(m) => m.values().for_each(|v| collect_json(v, out)),
+        _ => {}
+    }
+}
+fn replace_json(value: &mut Value, values: &mut std::slice::Iter<'_, String>) {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => *s = values.next().unwrap().clone(),
+        Value::Array(a) => a.iter_mut().for_each(|v| replace_json(v, values)),
+        Value::Object(m) => m.values_mut().for_each(|v| replace_json(v, values)),
+        _ => {}
+    }
+}
+fn collect_yaml(value: &serde_yaml::Value, out: &mut Vec<String>) {
+    use serde_yaml::Value as Y;
+    match value {
+        Y::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+        Y::Sequence(a) => a.iter().for_each(|v| collect_yaml(v, out)),
+        Y::Mapping(m) => m.values().for_each(|v| collect_yaml(v, out)),
+        Y::Tagged(t) => collect_yaml(&t.value, out),
+        _ => {}
+    }
+}
+fn replace_yaml(value: &mut serde_yaml::Value, values: &mut std::slice::Iter<'_, String>) {
+    use serde_yaml::Value as Y;
+    match value {
+        Y::String(s) if !s.trim().is_empty() => *s = values.next().unwrap().clone(),
+        Y::Sequence(a) => a.iter_mut().for_each(|v| replace_yaml(v, values)),
+        Y::Mapping(m) => m.values_mut().for_each(|v| replace_yaml(v, values)),
+        Y::Tagged(t) => replace_yaml(&mut t.value, values),
+        _ => {}
+    }
+}
+fn yaml_shape(value: &serde_yaml::Value) -> serde_yaml::Value {
+    let mut copy = value.clone();
+    let mut units = Vec::new();
+    collect_yaml(value, &mut units);
+    let empty = vec![String::new(); units.len()];
+    replace_yaml(&mut copy, &mut empty.iter());
+    copy
+}
+
+fn apple_entries(text: &str) -> Result<BTreeMap<String, String>> {
+    // Parse comments and entries together so URLs inside quoted values are not stripped.
+    let token =
+        Regex::new(r#"(?s)/\*.*?\*/|//[^\n]*|("(?:\\.|[^"\\])*")\s*=\s*("(?:\\.|[^"\\])*")\s*;"#)?;
+    let mut end = 0;
+    let mut entries = BTreeMap::new();
+    for cap in token.captures_iter(text) {
+        let full = cap.get(0).unwrap();
+        ensure!(
+            text[end..full.start()].trim().is_empty(),
+            "invalid .strings syntax"
+        );
+        if let (Some(key), Some(value)) = (cap.get(1), cap.get(2)) {
+            ensure!(
+                entries
+                    .insert(key.as_str().into(), value.as_str().into())
+                    .is_none(),
+                "duplicate .strings key"
+            );
+        }
+        end = full.end();
+    }
+    ensure!(text[end..].trim().is_empty(), "invalid .strings syntax");
+    Ok(entries)
+}
+
+fn validate_po(source: &str, output: &str) -> Result<()> {
+    let source = rspolib::pofile(source)?;
+    let target = rspolib::pofile(output).context("invalid translated PO catalog")?;
+    let identity = |e: &rspolib::POEntry| {
+        (
+            e.msgctxt.clone(),
+            e.msgid.clone(),
+            e.msgid_plural.clone(),
+            e.comment.clone(),
+            e.tcomment.clone(),
+            e.occurrences.clone(),
+        )
+    };
+    let original = source
+        .entries
+        .iter()
+        .filter(|e| !e.obsolete)
+        .map(&identity)
+        .collect::<Vec<_>>();
+    let translated = target
+        .entries
+        .iter()
+        .filter(|e| !e.obsolete)
+        .map(&identity)
+        .collect::<Vec<_>>();
+    ensure!(
+        original == translated,
+        "gettext source keys, contexts or plural IDs changed"
+    );
+    let nplurals = target
+        .metadata
+        .get("Plural-Forms")
+        .and_then(|s| Regex::new(r"nplurals\s*=\s*(\d+)").unwrap().captures(s))
+        .and_then(|c| c[1].parse::<usize>().ok());
+    for entry in target
+        .entries
+        .iter()
+        .filter(|e| !e.obsolete && !e.msgid.is_empty())
+    {
+        ensure!(
+            !entry.flags.iter().any(|f| f == "fuzzy"),
+            "gettext translation is fuzzy"
+        );
+        if let Some(plural) = &entry.msgid_plural {
+            let count = nplurals.context("plural catalog requires a Plural-Forms header")?;
+            ensure!(
+                count > 0 && entry.msgstr_plural.len() == count,
+                "gettext plural count mismatch"
+            );
+            for (index, value) in entry.msgstr_plural.iter().enumerate() {
+                validate_tokens(if index == 0 { &entry.msgid } else { plural }, value)?;
+            }
+        } else {
+            validate_tokens(
+                &entry.msgid,
+                entry.msgstr.as_deref().context("missing msgstr")?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
+    ensure!(
+        source.trim().is_empty() || !output.trim().is_empty(),
+        "nonempty source translated to empty text"
+    );
+    let re = Regex::new(
+        r"\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22]+|`+[^`\n]+`+",
+    )?;
+    let tokens = |text: &str| {
+        let mut counts = BTreeMap::new();
+        for token in re.find_iter(text) {
+            *counts.entry(token.as_str().to_owned()).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    ensure!(
+        tokens(source) == tokens(output),
+        "translation changed placeholders, code, or URLs"
+    );
+    Ok(())
+}

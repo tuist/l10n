@@ -1,0 +1,667 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tempfile::TempDir;
+use tiny_http::{Response, Server};
+
+struct Provider {
+    url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Provider {
+    fn new(reply: impl Fn(&[String], usize) -> Vec<String> + Send + 'static) -> Self {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                if let Some(mut request) = server.recv_timeout(Duration::from_millis(50)).unwrap() {
+                    assert_eq!(request.url(), "/chat/completions");
+                    let input: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                    let units: Vec<String> =
+                        serde_json::from_str(input["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
+                    let index = captured.lock().unwrap().len();
+                    let output = reply(&units, index);
+                    captured.lock().unwrap().push(input);
+                    request.respond(Response::from_string(json!({"choices":[{"finish_reason":"stop","message":{"content":serde_json::to_string(&output).unwrap()}}]}).to_string()).with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap())).unwrap();
+                }
+            }
+        });
+        Self {
+            url,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+fn run(root: &Path, provider: Option<&Provider>, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_l10n"));
+    command
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("L10N_API_KEY")
+        .env_remove("GITHUB_OUTPUT")
+        .env("STRUO_CACHE_PROVIDER", "local");
+    if let Some(provider) = provider {
+        command
+            .env("L10N_API_URL", &provider.url)
+            .env("L10N_API_KEY", "test-not-a-real-secret");
+    }
+    command.output().unwrap()
+}
+fn success(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+fn german(units: &[String], _: usize) -> Vec<String> {
+    units
+        .iter()
+        .map(|s| {
+            s.replace("Hello", "Hallo")
+                .replace("Welcome", "Willkommen")
+                .replace("world", "Welt")
+                .replace("Read", "Lesen")
+                .replace("More", "Mehr")
+        })
+        .collect()
+}
+fn config(root: &Path) {
+    write(root,"L10N.md","---\nsource_language: en\nmodel: test-model\nsources:\n  'docs/**/*.md': 'i18n/{locale}/{relpath}'\n  'messages.json': 'messages/{locale}.json'\ntargets: [de]\n---\nKeep Tuist unchanged.\n");
+}
+
+#[test]
+fn translates_preserving_structure_and_only_requests_changed_units() {
+    let root = TempDir::new().unwrap();
+    config(root.path());
+    write(root.path(),"docs/guide/start.md","---\ntitle: Hello\nslug: start\n---\n# Hello {name}\n\nRead [Hello](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
+    write(
+        root.path(),
+        "messages.json",
+        r#"{"greeting":"Hello {name}","nested":["Welcome",7,false],"empty":""}"#,
+    );
+    let provider = Provider::new(german);
+    let first = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(first["changed"].as_array().unwrap().len(), 4);
+    assert_eq!(fs::read_to_string(root.path().join("i18n/de/guide/start.md")).unwrap(),"---\ntitle: Hello\nslug: start\n---\n# Hallo {name}\n\nLesen [Hallo](https://example.com/a) and `hello()`!\n\n```rust\nprintln!(\"Hello\");\n```\n");
+    let messages: Value =
+        serde_json::from_str(&fs::read_to_string(root.path().join("messages/de.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        messages,
+        json!({"greeting":"Hallo {name}","nested":["Willkommen",7,false],"empty":""})
+    );
+    let count = provider.count();
+    let noop = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(noop["changed"], json!([]));
+    assert_eq!(noop["skipped"], 2);
+    assert_eq!(provider.count(), count);
+    write(
+        root.path(),
+        "messages.json",
+        r#"{"greeting":"Hello world {name}","nested":["Welcome",7,false],"empty":""}"#,
+    );
+    let edit = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(edit["translated_units"], 1);
+    assert_eq!(edit["cached_units"], 1);
+    assert_eq!(provider.count(), count + 1);
+    let last = provider.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last["messages"][1]["content"], "[\"Hello world {name}\"]");
+}
+
+#[test]
+fn scoped_rules_locale_overlays_exclusions_and_output_collisions() {
+    let root = TempDir::new().unwrap();
+    config(root.path());
+    write(root.path(), "docs/a.md", "Hello");
+    write(root.path(), "docs/private.md", "Hello");
+    write(root.path(),"docs/L10N.md","---\ntargets: {de: German, ja: Japanese}\nexclude: ['docs/private.md']\n---\nDocumentation voice.\n");
+    write(
+        root.path(),
+        "docs/L10N/de.md",
+        "---\nmodel: german-model\nglossary: {cache: Zwischenspeicher}\n---\nUse formal German.\n",
+    );
+    let plan = success(run(root.path(), None, &["plan", "--locale", "de"]));
+    assert_eq!(plan.as_array().unwrap().len(), 1);
+    assert_eq!(plan[0]["output"], "i18n/de/a.md");
+    assert_eq!(plan[0]["model"], "german-model");
+    let context = plan[0]["context"].as_str().unwrap();
+    assert!(
+        context.contains("Keep Tuist unchanged.")
+            && context.contains("Documentation voice.")
+            && context.contains("Use formal German.")
+            && context.contains("Zwischenspeicher")
+    );
+    write(root.path(), "docs/b.md", "More");
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'docs/*.md': 'same.md'}\ntargets: [de]\n---\n",
+    );
+    let error = run(root.path(), None, &["plan"]);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("multiple translations"));
+}
+
+#[test]
+fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 1\n---\n",
+    );
+    write(root.path(), "source.json", r#"{"message":"Hello {name}"}"#);
+    write(root.path(), "de.json", "previous translation\n");
+    let provider = Provider::new(|units, index| {
+        if index == 0 {
+            vec!["Hallo".into()]
+        } else {
+            german(units, index)
+        }
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(provider.count(), 2);
+    assert!(
+        provider.requests.lock().unwrap()[1]["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("placeholders")
+    );
+    let before = fs::read(root.path().join("de.json")).unwrap();
+    let state = fs::read(root.path().join(".glossia/source.json/de.lock")).unwrap();
+    write(
+        root.path(),
+        "source.json",
+        r#"{"message":"Welcome {name}"}"#,
+    );
+    let invalid = Provider::new(|_, _| vec!["".into()]);
+    let failure = run(root.path(), Some(&invalid), &["translate"]);
+    assert!(!failure.status.success());
+    assert_eq!(fs::read(root.path().join("de.json")).unwrap(), before);
+    assert_eq!(
+        fs::read(root.path().join(".glossia/source.json/de.lock")).unwrap(),
+        state
+    );
+}
+
+#[test]
+fn rejects_escaping_and_symlink_outputs_before_provider_calls() {
+    let root = TempDir::new().unwrap();
+    write(root.path(), "source.txt", "Hello");
+    for template in ["../escape.txt", "/tmp/escape.txt", ".git/config", "L10N.md"] {
+        write(
+            root.path(),
+            "L10N.md",
+            &format!("---\nsources: {{'source.txt': '{template}'}}\ntargets: [de]\n---\n"),
+        );
+        assert!(
+            !run(root.path(), None, &["plan"]).status.success(),
+            "{template}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked")).unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.txt': 'linked/de.txt'}\ntargets: [de]\n---\n",
+        );
+        assert!(!run(root.path(), None, &["plan"]).status.success());
+    }
+}
+
+#[test]
+fn struo_cache_replays_validated_translations_without_provider_credentials() {
+    if Command::new("struo").arg("--version").output().is_err() {
+        return;
+    }
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "struo.toml",
+        "[workspace]\ninclude = ['struo.toml']\n[infrastructure.cache]\nprovider = 'local'\n",
+    );
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.txt': 'de.txt'}\ntargets: [de]\n---\n",
+    );
+    write(root.path(), "source.txt", "Hello {name}\n");
+    let provider = Provider::new(german);
+    success(run(root.path(), Some(&provider), &["translate", "--cache"]));
+    assert_eq!(provider.count(), 1);
+    fs::remove_dir_all(root.path().join(".l10n")).unwrap();
+    fs::remove_file(root.path().join("de.txt")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_l10n"))
+        .arg("-C")
+        .arg(root.path())
+        .args(["translate", "--cache"])
+        .env("L10N_API_URL", &provider.url)
+        .env("STRUO_CACHE_PROVIDER", "local")
+        .env_remove("L10N_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GITHUB_OUTPUT")
+        .output()
+        .unwrap();
+    let summary = success(output);
+    assert_eq!(summary["translated_units"], 0);
+    assert_eq!(summary["cached_units"], 1);
+    assert_eq!(provider.count(), 1);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.txt")).unwrap(),
+        "Hallo {name}\n"
+    );
+}
+
+#[test]
+fn custom_validator_sees_real_path_and_restores_existing_file_on_failure() {
+    let root = TempDir::new().unwrap();
+    write(root.path(),"L10N.md","---\nsources: {'source.custom': 'de.custom'}\ntargets: [de]\nvalidation: [sh, -c, 'test -f \"$L10N_OUTPUT\" && exit 1']\nretries: 0\n---\n");
+    write(root.path(), "source.custom", "Hello");
+    write(root.path(), "de.custom", "original");
+    let provider = Provider::new(german);
+    assert!(!run(root.path(), Some(&provider), &["translate"])
+        .status
+        .success());
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.custom")).unwrap(),
+        "original"
+    );
+    assert!(!root.path().join(".glossia/source.custom/de.lock").exists());
+}
+
+#[test]
+fn validates_native_catalog_keys_and_gettext_values() {
+    for (extension,source,translated) in [
+        ("strings", "/* greeting */\n\"greeting\" = \"Hello %1$@\";\n", "/* greeting */\n\"greeting\" = \"Hallo %1$@\";\n"),
+        ("xml", "<resources><string name=\"hello\">Hello %1$s</string><string name=\"brand\" translatable=\"false\">Tuist</string></resources>", "<resources><string name=\"hello\">Hallo %1$s</string><string name=\"brand\" translatable=\"false\">Tuist</string></resources>"),
+        ("pot", "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\n#: src/main.rs:1\nmsgid \"Hello %{name}\"\nmsgstr \"\"\n", "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Language: de\\n\"\n\n#: src/main.rs:1\nmsgid \"Hello %{name}\"\nmsgstr \"Hallo %{name}\"\n"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let output_ext = if extension == "pot" { "po" } else { extension };
+        write(root.path(),"L10N.md",&format!("---\nsources: {{'source.{extension}': 'de.{output_ext}'}}\ntargets: [de]\nretries: 0\n---\n"));
+        write(root.path(),&format!("source.{extension}"),source);
+        let text = translated.to_owned();
+        let provider = Provider::new(move |_,_| vec![text.clone()]);
+        success(run(root.path(),Some(&provider),&["translate"]));
+        assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
+        fs::remove_dir_all(root.path().join(".glossia")).unwrap();
+        fs::remove_dir_all(root.path().join(".l10n/cache")).unwrap();
+        let text = translated.replace("greeting","different-key").replace("name=\"hello\"","name=\"changed\"").replace("msgid \"Hello", "msgid \"Changed");
+        let invalid = Provider::new(move |_,_| vec![text.clone()]);
+        assert!(!run(root.path(),Some(&invalid),&["translate"]).status.success(),"{extension} key mutation accepted");
+        assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
+    }
+}
+
+#[test]
+fn model_changes_invalidate_translation_memory_and_manual_edits_are_protected() {
+    let root = TempDir::new().unwrap();
+    let configure = |model: &str| {
+        write(
+            root.path(),
+            "L10N.md",
+            &format!(
+                "---\nmodel: {model}\nsources: {{'source.txt': 'de.txt'}}\ntargets: [de]\n---\n"
+            ),
+        )
+    };
+    configure("first-model");
+    write(root.path(), "source.txt", "Hello");
+    let provider = Provider::new(|_, index| {
+        vec![if index == 0 {
+            "Hallo".into()
+        } else {
+            "Servus".into()
+        }]
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    configure("second-model");
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(provider.count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.txt")).unwrap(),
+        "Servus"
+    );
+    let baseline = fs::read(root.path().join(".glossia/source.txt/de.lock")).unwrap();
+    write(root.path(), "de.txt", "Human correction");
+    let noop = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(noop["changed"], json!([]));
+    assert_eq!(
+        fs::read(root.path().join(".glossia/source.txt/de.lock")).unwrap(),
+        baseline
+    );
+    write(root.path(), "source.txt", "Welcome");
+    let failure = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("manual changes"));
+    assert_eq!(provider.count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.txt")).unwrap(),
+        "Human correction"
+    );
+}
+
+#[test]
+fn deleted_last_source_retires_outputs_only_for_requested_locales() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.txt': 'translations/{locale}.txt'}\ntargets: [de, es]\n---\n",
+    );
+    write(root.path(), "source.txt", "Hello");
+    let provider = Provider::new(german);
+    success(run(root.path(), Some(&provider), &["translate"]));
+    fs::remove_file(root.path().join("source.txt")).unwrap();
+    write(root.path(), "replacement.txt", "Welcome");
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'replacement.txt': 'translations/{locale}.txt'}\ntargets: [de, es]\n---\n",
+    );
+    let collision = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("owned by lock"));
+    assert_eq!(provider.count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("translations/de.txt")).unwrap(),
+        "Hallo"
+    );
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.txt': 'translations/{locale}.txt'}\ntargets: [de, es]\n---\n",
+    );
+    let deleted = success(run(
+        root.path(),
+        Some(&provider),
+        &["translate", "--locale", "de"],
+    ));
+    assert!(deleted["changed"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("translations/de.txt")));
+    assert!(!root.path().join("translations/de.txt").exists());
+    assert!(root.path().join("translations/es.txt").exists());
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert!(!root.path().join("translations/es.txt").exists());
+    assert_eq!(provider.count(), 2);
+}
+
+#[test]
+fn translates_yaml_and_frontmatter_without_changing_keys_or_types() {
+    let root = TempDir::new().unwrap();
+    write(root.path(),"L10N.md","---\nsources: {'source.yaml': 'de.yaml', 'source.md': 'de.md', 'nimble.md': 'nimble-de.md'}\ntargets: [de]\nfrontmatter: translate\n---\n");
+    write(
+        root.path(),
+        "source.yaml",
+        "greeting: Hello\nitems: [Welcome, 42, true]\n",
+    );
+    write(
+        root.path(),
+        "source.md",
+        "---\ntitle: Hello\norder: 7\npublished: true\n---\n# Welcome\n",
+    );
+    write(root.path(),"nimble.md","%{\n  title: \"Hello\",\n  slug: \"Hello\",\n  order: 3,\n  highlights: [%{title: \"Welcome\", icon: \"Hello\"}]\n}\n---\n\n# Welcome\n");
+    let provider = Provider::new(german);
+    success(run(root.path(), Some(&provider), &["translate"]));
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(root.path().join("de.yaml")).unwrap()).unwrap();
+    assert_eq!(yaml["greeting"].as_str(), Some("Hallo"));
+    assert_eq!(yaml["items"][0].as_str(), Some("Willkommen"));
+    assert_eq!(yaml["items"][1].as_i64(), Some(42));
+    assert_eq!(yaml["items"][2].as_bool(), Some(true));
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.md")).unwrap(),
+        "---\ntitle: Hallo\norder: 7\npublished: true\n---\n# Willkommen\n"
+    );
+    assert_eq!(fs::read_to_string(root.path().join("nimble-de.md")).unwrap(),"%{\n  title: \"Hallo\",\n  slug: \"Hello\",\n  order: 3,\n  highlights: [%{title: \"Willkommen\", icon: \"Hello\"}]\n}\n---\n\n# Willkommen\n");
+}
+
+#[test]
+fn retains_json_frontmatter_for_tuist_documentation() {
+    let root = TempDir::new().unwrap();
+    write(root.path(), "L10N.md", "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nfrontmatter: translate\nretries: 0\n---\n");
+    write(
+        root.path(),
+        "source.md",
+        "---\n{\"title\":\"Hello\",\"order\":7}\n---\n# Welcome\n",
+    );
+    let yaml = Provider::new(|units, _| {
+        units
+            .iter()
+            .map(|s| {
+                if s.starts_with('{') {
+                    "title: Hallo\norder: 7\n".into()
+                } else {
+                    "Willkommen".into()
+                }
+            })
+            .collect()
+    });
+    let rejected = run(root.path(), Some(&yaml), &["translate"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("JSON frontmatter"));
+    assert!(!root.path().join("de.md").exists());
+    let provider = Provider::new(german);
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.md")).unwrap(),
+        "---\n{\"title\":\"Hallo\",\"order\":7}\n---\n# Willkommen\n"
+    );
+}
+
+#[test]
+fn imports_glossia_locks_and_records_git_provenance_without_blessing_external_edits() {
+    let root = TempDir::new().unwrap();
+    let mut legacy: Value =
+        serde_json::from_str(include_str!("fixtures/glossia.lock.json")).unwrap();
+    let source = legacy["source_path"].as_str().unwrap().to_owned();
+    let output = legacy["output_path"].as_str().unwrap().to_owned();
+    let path = format!(".glossia/{source}/de.lock");
+    write(
+        root.path(),
+        "L10N.md",
+        &format!("---\nsources: {{'{source}': '{output}'}}\ntargets: [de]\n---\n"),
+    );
+    write(root.path(), &source, "Hello");
+    write(root.path(), &output, "Hallo");
+    write(root.path(), &path, &legacy.to_string());
+    let provider = Provider::new(german);
+    let rejected = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("manual changes"));
+    assert_eq!(provider.count(), 0);
+    // An independently calculated SHA-256 for the fixture target, not the CLI's helper.
+    legacy["output_hash"] =
+        json!("753692ec36adb4c794c973945eb2a99c1649703ea6f76bf259abb4fb838e013e");
+    write(root.path(), &path, &legacy.to_string());
+    assert!(Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "fixture"
+        ])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let translated = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(translated["changed"], json!([path]));
+    let lock: Value = serde_json::from_slice(&fs::read(root.path().join(&path)).unwrap()).unwrap();
+    assert_eq!(lock["output_hash"], legacy["output_hash"]);
+    assert_ne!(lock["hash"], legacy["hash"]);
+    assert_eq!(lock["hash"], lock["hash_tree"]["root"]["hash"]);
+    assert_eq!(lock["baseline_schema_version"], 1);
+    assert_eq!(lock["protection_state"], "recorded");
+    assert_eq!(
+        lock["source_commit_sha"],
+        String::from_utf8_lossy(&head.stdout).trim()
+    );
+    assert!(lock["translation_session_id"].is_null());
+    assert_eq!(
+        success(run(root.path(), Some(&provider), &["translate"]))["skipped"],
+        1
+    );
+    assert_eq!(provider.count(), 1);
+    write(root.path(), &path, "{broken");
+    let invalid = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid translation lock"));
+    assert_eq!(provider.count(), 1);
+}
+
+#[test]
+fn gettext_locks_ignore_reference_churn_reuse_messages_and_invalidate_on_context_changes() {
+    let root = TempDir::new().unwrap();
+    let configure = |context| {
+        write(root.path(), "L10N.md", &format!("---\nsources: {{'source.pot': 'de.po'}}\ntargets: [de]\nretries: 0\n---\n{context}\n"))
+    };
+    configure("Initial voice");
+    let source = "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\n#: src/b.rs:2 src/a.rs:9\nmsgid \"Hello\"\nmsgstr \"\"\n\nmsgid \"One file\"\nmsgid_plural \"Many files\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n";
+    write(root.path(), "source.pot", source);
+    let provider = Provider::new(|units, index| {
+        units
+            .iter()
+            .map(|text| {
+                let mut catalog = rspolib::pofile(text.as_str()).unwrap();
+                catalog.metadata.insert("Language".into(), "de".into());
+                catalog
+                    .metadata
+                    .insert("Plural-Forms".into(), "nplurals=2; plural=(n != 1);".into());
+                for entry in &mut catalog.entries {
+                    if entry.msgid_plural.is_some() {
+                        entry.msgstr_plural = vec!["Eine Datei".into(), "Viele Dateien".into()];
+                    } else {
+                        entry.msgstr = Some(
+                            match entry.msgid.as_str() {
+                                "Hello" if index == 0 => "Hallo",
+                                "Hello" => "Servus",
+                                "More" => "Mehr",
+                                _ => panic!("unexpected fixture msgid"),
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                catalog.to_string()
+            })
+            .collect()
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    let baseline = fs::read(root.path().join(".glossia/source.pot/de.lock")).unwrap();
+    let churn = source.replace(
+        "#: src/b.rs:2 src/a.rs:9",
+        "#: src/a.rs:99\n#: src/b.rs:44 src/a.rs:42",
+    );
+    write(root.path(), "source.pot", &churn);
+    let noop = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(noop["changed"], json!([]));
+    assert_eq!(provider.count(), 1);
+    assert_eq!(
+        fs::read(root.path().join(".glossia/source.pot/de.lock")).unwrap(),
+        baseline
+    );
+    write(
+        root.path(),
+        "source.pot",
+        &format!("{churn}\nmsgid \"More\"\nmsgstr \"\"\n"),
+    );
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(provider.count(), 2);
+    let request = provider.requests.lock().unwrap()[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!request.contains("Hello"));
+    assert!(!request.contains("One file"));
+    let catalog = rspolib::pofile(
+        fs::read_to_string(root.path().join("de.po"))
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(catalog.entries[0].msgstr.as_deref(), Some("Hallo"));
+    assert_eq!(
+        catalog.entries[0].occurrences[0],
+        ("src/a.rs".into(), "99".into())
+    );
+    assert_eq!(
+        catalog.entries[1].msgstr_plural,
+        ["Eine Datei", "Viele Dateien"]
+    );
+    assert_eq!(catalog.entries[2].msgstr.as_deref(), Some("Mehr"));
+    configure("Changed voice");
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(provider.count(), 3);
+    let request = provider.requests.lock().unwrap()[2]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(request.contains("Hello") && request.contains("One file") && request.contains("More"));
+    let catalog = rspolib::pofile(
+        fs::read_to_string(root.path().join("de.po"))
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(catalog.entries[0].msgstr.as_deref(), Some("Servus"));
+}

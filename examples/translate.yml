@@ -1,0 +1,24 @@
+# Copy to .github/workflows/translate.yml in the consuming repository.
+name: Translations
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: translations
+  cancel-in-progress: false
+
+jobs:
+  translate:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      # Pin this action to a release commit after l10n's first release.
+      - uses: tuist/l10n@main
+        with:
+          api-key: ${{ secrets.L10N_API_KEY }}

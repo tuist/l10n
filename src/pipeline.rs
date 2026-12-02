@@ -1,0 +1,298 @@
+use crate::{
+    cache::{self, Cache},
+    config::{safe_path, Item},
+    document::{self, Document},
+    locks::{self, Lock, ENGINE_VERSION},
+    provider::Provider,
+};
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+#[derive(Default, Serialize)]
+pub struct Summary {
+    pub changed: Vec<String>,
+    pub skipped: usize,
+    pub translated_units: usize,
+    pub cached_units: usize,
+}
+
+fn validate_command(root: &Path, item: &Item, candidate: &str) -> Result<()> {
+    if item.validation.is_empty() {
+        return Ok(());
+    }
+    let path = safe_path(root, &item.output)?;
+    let previous = match fs::read(&path) {
+        Ok(v) => Some(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    cache::write(root, &item.output, candidate.as_bytes())?;
+    let status = Command::new(&item.validation[0])
+        .args(&item.validation[1..])
+        .current_dir(root)
+        .env("L10N_OUTPUT", &item.output)
+        .env("L10N_SOURCE", &item.source)
+        .env("L10N_LOCALE", &item.locale)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // Restore the original even when the command could not be started.
+    if let Some(bytes) = previous {
+        cache::write(root, &item.output, &bytes)?;
+    } else {
+        fs::remove_file(&path)?;
+    }
+    ensure!(
+        status
+            .context("could not execute validation argv")?
+            .success(),
+        "repository validation command rejected {}",
+        item.output
+    );
+    Ok(())
+}
+
+pub fn translate(
+    root: &Path,
+    plan: &[Item],
+    remote_cache: bool,
+    locale_filter: Option<&str>,
+) -> Result<Summary> {
+    let existing_locks = locks::all(root)?;
+    for item in plan {
+        for (path, locale, lock) in &existing_locks {
+            ensure!(
+                lock.output_path != item.output
+                    || (lock.source_path == item.source && locale == &item.locale),
+                "{} is owned by lock {path}; reconcile that lock before reassigning its output",
+                item.output
+            );
+        }
+    }
+    let provider = Provider::new()?;
+    let cache = Cache::new(root, remote_cache);
+    let mut summary = Summary::default();
+    let mut pending = Vec::new();
+    for item in plan {
+        let source = fs::read_to_string(safe_path(root, &item.source)?)?;
+        let validators = item
+            .validation
+            .iter()
+            .map(|arg| {
+                let path = root.join(arg);
+                if path.is_file() {
+                    fs::read(path).map(|b| blake3::hash(&b).to_hex().to_string())
+                } else {
+                    Ok(String::new())
+                }
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let tree = locks::tree(item, &source, &provider.endpoint, &validators);
+        let lock = Lock::read(root, &item.source, &item.locale)?;
+        let current = match fs::read(safe_path(root, &item.output)?) {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(entry) = &lock {
+            ensure!(
+                entry.output_path == item.output,
+                "output mapping changed for {}; move or remove its lock explicitly",
+                item.source
+            );
+            if let Some(bytes) = &current {
+                let actual = locks::digest(bytes);
+                if entry.hash == tree["root"]["hash"] {
+                    // Preserve external edits without blessing them as a new generated baseline.
+                    summary.skipped += 1;
+                    continue;
+                }
+                ensure!(
+                    entry.output_hash == actual,
+                    "{} has manual changes and stale inputs; reconcile it before translating",
+                    item.output
+                );
+            }
+            ensure!(
+                entry
+                    .metadata
+                    .get("protection_state")
+                    .and_then(|v| v.as_str())
+                    != Some("active"),
+                "{} has an active protection lock; reconcile it explicitly before translating",
+                item.output
+            );
+        }
+        let mut doc = Document::parse(
+            &source,
+            &item.source,
+            &item.frontmatter,
+            !item.validation.is_empty(),
+        )
+        .with_context(|| item.source.clone())?;
+        if let (Some(lock), Some(output)) = (&lock, &current) {
+            if locks::is_po(&item.source) && lock.context_matches(&tree) {
+                if let Some(units) = &lock.po_units {
+                    doc.reuse_po(std::str::from_utf8(output)?, units)?;
+                }
+            }
+        }
+        let keys = doc
+            .units
+            .iter()
+            .map(|unit| {
+                cache::hash(&(
+                    "l10n-unit",
+                    ENGINE_VERSION,
+                    &provider.endpoint,
+                    &item.model,
+                    Provider::prompt(item),
+                    unit,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut translated = keys
+            .iter()
+            .map(|key| cache.get(key))
+            .collect::<Result<Vec<_>>>()?;
+        summary.cached_units += translated.iter().filter(|t| t.is_some()).count();
+        let mut feedback = None;
+        let mut accepted = None;
+        for attempt in 0..=item.retries {
+            let result = (|| -> Result<String> {
+                let missing = translated
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.is_none().then_some(i))
+                    .collect::<Vec<_>>();
+                let mut start = 0;
+                while start < missing.len() {
+                    let mut end = start;
+                    let mut bytes = 0;
+                    while end < missing.len() && end - start < 40 && (bytes < 6000 || end == start)
+                    {
+                        bytes += doc.units[missing[end]].len();
+                        end += 1;
+                    }
+                    let units = missing[start..end]
+                        .iter()
+                        .map(|i| doc.units[*i].clone())
+                        .collect::<Vec<_>>();
+                    let output = provider.translate(item, &units, feedback.as_deref())?;
+                    summary.translated_units += output.len();
+                    for (index, text) in missing[start..end].iter().zip(output) {
+                        translated[*index] = Some(text);
+                    }
+                    start = end;
+                }
+                let values = translated
+                    .iter()
+                    .map(|t| t.clone().context("missing translation unit"))
+                    .collect::<Result<Vec<_>>>()?;
+                // Revalidate cached units too. Catalogs validate each msgstr after assembly.
+                let extension = Path::new(&item.source)
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
+                if !matches!(extension.as_str(), "po" | "pot") {
+                    for (source, value) in doc.units.iter().zip(&values) {
+                        document::validate_tokens(source, value)?;
+                    }
+                }
+                let rendered = doc.render(&values)?;
+                validate_command(root, item, &rendered)?;
+                Ok(rendered)
+            })();
+            match result {
+                Ok(output) => {
+                    accepted = Some(output);
+                    break;
+                }
+                Err(error) if attempt < item.retries => {
+                    feedback = Some(format!("{error:#}"));
+                    translated.fill(None);
+                    eprintln!(
+                        "Retrying {} after validation/provider failure ({}/{})",
+                        item.output,
+                        attempt + 1,
+                        item.retries
+                    );
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("translation failed for {}", item.output))
+                }
+            }
+        }
+        let output = accepted.context("no accepted translation")?;
+        for (key, text) in keys.iter().zip(&translated) {
+            cache.put(key, text.as_deref().unwrap())?;
+        }
+        let entry = Lock::new(item, tree, &output, &source, root)?;
+        if current.as_deref() != Some(output.as_bytes()) {
+            summary.changed.push(item.output.clone());
+            pending.push((item.output.clone(), Some(output.into_bytes())));
+        }
+        let lock_path = locks::path(&item.source, &item.locale);
+        summary.changed.push(lock_path.clone());
+        pending.push((
+            lock_path,
+            Some(format!("{}\n", serde_json::to_string_pretty(&entry)?).into_bytes()),
+        ));
+    }
+    // Retire outputs only when the source was deleted, not for a locale-filtered run or a changed mapping.
+    for (lock_path, locale, entry) in existing_locks {
+        if safe_path(root, &entry.source_path)?.exists()
+            || locale_filter.is_some_and(|filter| filter != locale)
+        {
+            continue;
+        }
+        ensure!(
+            entry
+                .metadata
+                .get("protection_state")
+                .and_then(|v| v.as_str())
+                != Some("active"),
+            "refusing to delete an actively protected translation {}",
+            entry.output_path
+        );
+        let path = entry.output_path;
+        let output = safe_path(root, &path)?;
+        if output.is_file() {
+            ensure!(
+                locks::digest(fs::read(&output)?) == entry.output_hash,
+                "refusing to delete manually edited translation {path}"
+            );
+            summary.changed.push(path.clone());
+            // Deletions are applied only after every candidate has passed validation.
+            pending.push((path.clone(), None));
+        }
+        summary.changed.push(lock_path.clone());
+        pending.push((lock_path, None));
+    }
+    for (path, bytes) in pending {
+        if let Some(bytes) = bytes {
+            cache::write(root, &path, &bytes)?;
+        } else {
+            fs::remove_file(safe_path(root, &path)?)?;
+        }
+    }
+    cache::write(
+        root,
+        ".l10n/report.json",
+        format!("{}\n", serde_json::to_string_pretty(&summary)?).as_bytes(),
+    )?;
+    if let Ok(output) = std::env::var("GITHUB_OUTPUT") {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(output)?;
+        writeln!(file, "changed={}", !summary.changed.is_empty())?;
+    }
+    Ok(summary)
+}

@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MISE_AUTO_INSTALL: "false"
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+  MISE_NOT_FOUND_AUTO_INSTALL: "false"
+  MISE_EXEC_AUTO_INSTALL: "false"
+
+jobs:
+  detect:
+    runs-on: ubuntu-22.04
+    outputs:
+      should-release: ${{ steps.detect.outputs.should-release }}
+      next-version: ${{ steps.detect.outputs.next-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
+        with:
+          version: "2026.11.16"
+          install_args: "git-cliff"
+      - name: Test release selection offline
+        run: python3 scripts/test-release.py
+      - id: detect
+        run: scripts/release/detect.sh
+        env:
+          # git-cliff's PR lookup must be authenticated, and API errors
+          # must fail detection rather than silently skip a release.
+          GITHUB_TOKEN: ${{ github.token }}
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.should-release == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native GNU hosts keep glibc at 2.35; no cross-Linux linker needed.
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          # Apple clang/SDK on Apple Silicon supports the Intel slice.
+          - runner: macos-15
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
+        with:
+          version: "2026.11.16"
+          install_args: "rust github:tuist/struo python"
+      - run: rustup target add "${{ matrix.target }}"
+      - run: rustup component add rustfmt clippy
+      - name: Select Tuist cache when available
+        run: scripts/select-cache.sh
+      - run: mise run check
+      - run: mise run test
+      - name: Package native Rust graph build
+        run: scripts/release/package.sh --target "${{ matrix.target }}" --version "${{ needs.detect.outputs.next-version }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: l10n-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [detect, build]
+    if: needs.detect.outputs.should-release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@1648a7812b9aeae629881980618f079932869151
+        with:
+          version: "2026.11.16"
+          install_args: "git-cliff"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: l10n-*
+          merge-multiple: true
+          path: dist
+      - name: Verify asset checksums
+        run: |
+          for checksum in dist/*.sha256; do
+            (cd dist && sha256sum --check "$(basename "$checksum")")
+          done
+      - name: Generate release notes
+        run: scripts/release/notes.sh --version "${{ needs.detect.outputs.next-version }}" > release-notes.md
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Publish immutable merge revision
+        run: scripts/release/publish.sh --version "${{ needs.detect.outputs.next-version }}" --notes release-notes.md --dist dist
+        env:
+          GH_TOKEN: ${{ github.token }}

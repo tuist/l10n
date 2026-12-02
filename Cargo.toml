@@ -1,0 +1,28 @@
+[package]
+name = "l10n"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Repository-driven translation with incremental caching and pull requests"
+repository = "https://github.com/tuist/l10n"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+globset = "0.4"
+ignore = "0.4"
+pulldown-cmark = "0.13"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+roxmltree = "0.20"
+rspolib = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+
+[dev-dependencies]
+tiny_http = "0.12"
