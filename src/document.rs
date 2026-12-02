@@ -117,7 +117,16 @@ impl Document {
                     ranges,
                 }
             }
-            ext if custom_validation || matches!(ext, "po" | "pot" | "strings" | "xml") => {
+            "strings" => {
+                let mut ranges = apple_entries(source)?.into_values().collect::<Vec<_>>();
+                ranges.sort_by_key(|range| range.start);
+                units.extend(ranges.iter().map(|range| source[range.clone()].to_owned()));
+                Content::Ranges {
+                    source: source.into(),
+                    ranges,
+                }
+            }
+            ext if custom_validation || matches!(ext, "po" | "pot" | "xml") => {
                 units.push(source.into());
                 Content::Whole
             }
@@ -298,8 +307,8 @@ impl Document {
                     source.keys().eq(target.keys()),
                     "Apple resource keys changed"
                 );
-                for (key, text) in source {
-                    validate_tokens(&text, &target[&key])?;
+                for (key, range) in source {
+                    validate_tokens(&self.original[range], &output[target[&key].clone()])?;
                 }
             }
             "xml" => {
@@ -447,7 +456,7 @@ fn yaml_shape(value: &serde_yaml::Value) -> serde_yaml::Value {
     copy
 }
 
-fn apple_entries(text: &str) -> Result<BTreeMap<String, String>> {
+fn apple_entries(text: &str) -> Result<BTreeMap<String, Range<usize>>> {
     // Parse comments and entries together so URLs inside quoted values are not stripped.
     let token =
         Regex::new(r#"(?s)/\*.*?\*/|//[^\n]*|("(?:\\.|[^"\\])*")\s*=\s*("(?:\\.|[^"\\])*")\s*;"#)?;
@@ -459,11 +468,9 @@ fn apple_entries(text: &str) -> Result<BTreeMap<String, String>> {
             text[end..full.start()].trim().is_empty(),
             "invalid .strings syntax"
         );
-        if let (Some(key), Some(value)) = (cap.get(1), cap.get(2)) {
+        if let Some(key) = cap.get(1) {
             ensure!(
-                entries
-                    .insert(key.as_str().into(), value.as_str().into())
-                    .is_none(),
+                entries.insert(key.as_str().into(), full.range()).is_none(),
                 "duplicate .strings key"
             );
         }

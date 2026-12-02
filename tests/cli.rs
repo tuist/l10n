@@ -336,7 +336,13 @@ fn validates_native_catalog_keys_and_gettext_values() {
         write(root.path(),"L10N.md",&format!("---\nsources: {{'source.{extension}': 'de.{output_ext}'}}\ntargets: [de]\nretries: 0\n---\n"));
         write(root.path(),&format!("source.{extension}"),source);
         let text = translated.to_owned();
-        let provider = Provider::new(move |_,_| vec![text.clone()]);
+        let provider = Provider::new(move |units, index| {
+            if extension == "strings" {
+                german(units, index)
+            } else {
+                vec![text.clone()]
+            }
+        });
         success(run(root.path(),Some(&provider),&["translate"]));
         assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
         fs::remove_dir_all(root.path().join(".10n")).unwrap();
@@ -346,6 +352,74 @@ fn validates_native_catalog_keys_and_gettext_values() {
         assert!(!run(root.path(),Some(&invalid),&["translate"]).status.success(),"{extension} key mutation accepted");
         assert_eq!(fs::read_to_string(root.path().join(format!("de.{output_ext}"))).unwrap(),translated);
     }
+}
+
+#[test]
+fn apple_catalog_entries_translate_incrementally_without_rewriting_comments() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.strings': 'de.strings'}\ntargets: [de]\nretries: 0\n---\n",
+    );
+    let mut source = String::from("// Hello stays in comments\r\n");
+    let mut expected = source.clone();
+    for index in (0..138).rev() {
+        let comment = format!("/* Hello {index}: \"decoy\" = \"not an entry\"; */\r\n");
+        source.push_str(&comment);
+        expected.push_str(&comment);
+        source.push_str(&format!("\t\"key_{index}\"  =  \"Hello {index} %1$@ {{name}} https://example.com/{index} \\n \\\"quoted\\\"\" ;\r\n"));
+        expected.push_str(&format!("\t\"key_{index}\"  =  \"Hallo {index} %1$@ {{name}} https://example.com/{index} \\n \\\"quoted\\\"\" ;\r\n"));
+    }
+    write(root.path(), "source.strings", &source);
+    // Reproduce a provider returning a separate fragment for each catalog entry,
+    // even when the caller incorrectly sends the whole file as one input unit.
+    let provider = Provider::new(|units, index| {
+        let entries = units
+            .iter()
+            .flat_map(|unit| unit.lines())
+            .filter(|line| line.trim_start().starts_with('"'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        german(&entries, index)
+    });
+    let translated = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(translated["translated_units"], 138);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.strings")).unwrap(),
+        expected
+    );
+    let count = provider.count();
+    let noop = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(noop["skipped"], 1);
+    assert_eq!(provider.count(), count);
+
+    let baseline = fs::read(root.path().join(".10n/source.strings/de.lock")).unwrap();
+    write(
+        root.path(),
+        "source.strings",
+        &source.replace("Hello 73 %", "Welcome 73 %"),
+    );
+    let invalid = Provider::new(|_, _| vec![]);
+    let rejected = run(root.path(), Some(&invalid), &["translate"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("number of translation units"));
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.strings")).unwrap(),
+        expected
+    );
+    assert_eq!(
+        fs::read(root.path().join(".10n/source.strings/de.lock")).unwrap(),
+        baseline
+    );
+
+    let changed = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(changed["translated_units"], 1);
+    assert_eq!(changed["cached_units"], 137);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.strings")).unwrap(),
+        expected.replace("Hallo 73 %", "Willkommen 73 %")
+    );
 }
 
 #[test]
