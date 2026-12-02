@@ -105,7 +105,9 @@ impl Provider {
             .context("provider must return a JSON array of strings")?;
         ensure!(
             output.len() == units.len(),
-            "provider changed the number of translation units"
+            "provider changed the number of translation units: expected {}, received {}",
+            units.len(),
+            output.len()
         );
         Ok(output)
     }

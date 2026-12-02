@@ -403,7 +403,12 @@ fn apple_catalog_entries_translate_incrementally_without_rewriting_comments() {
     let invalid = Provider::new(|_, _| vec![]);
     let rejected = run(root.path(), Some(&invalid), &["translate"]);
     assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("number of translation units"));
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("number of translation units: expected 40, received 0"),
+        "{error}"
+    );
+    assert!(!error.contains("key_"));
     assert_eq!(
         fs::read_to_string(root.path().join("de.strings")).unwrap(),
         expected
