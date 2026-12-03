@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 
@@ -254,9 +255,62 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual((checkout / "de.txt").read_text(), self.source.replace("Hello", "Willkommen"))
         self.assertEqual((checkout / "z/de.txt").read_text(), "Hallo again\n")
 
+    def test_parallel_validation_and_checkpoints_survive_another_file_failure(self):
+        self.write("L10N.md", "---\nsources: {'input/*.json': 'output/{relpath}'}\ntargets: [de]\nvalidation: [python3, validate.py]\nretries: 0\n---\n")
+        self.write("validate.py",
+                   "import json, os, pathlib, time\n"
+                   "guard = pathlib.Path('.l10n-serialized')\nguard.mkdir()\n"
+                   "try:\n"
+                   "    time.sleep(0.05)\n"
+                   "    text = json.loads(pathlib.Path(os.environ['L10N_OUTPUT']).read_text())[0]\n"
+                   "    assert text.startswith('Hallo ') and 'REJECT' not in text\n"
+                   "finally:\n    guard.rmdir()\n")
+        program = self.root / "checkpoint"
+        program.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, subprocess, sys\n"
+            "guard = pathlib.Path('.l10n-serialized')\nguard.mkdir()\n"
+            "try:\n"
+            f"    subprocess.run([sys.executable, {str(CHECKPOINT)!r}], check=True)\n"
+            "finally:\n    guard.rmdir()\n")
+        program.chmod(0o755)
+        for index in range(6):
+            self.write(f"input/{index}.json", json.dumps([f"Hello {index}"]))
+        self.git("add", ".")
+        self.commit("add parallel validation fixtures")
+        self.git("push", "--quiet", "origin", "main")
+        checkout = self.fresh_checkout()
+        env = dict(self.env, L10N_API_KEY="fixture-not-a-secret")
+        args = ("l10n", "translate", "--jobs", "3", "--checkpoint", str(program))
+        result = json.loads(self.command(checkout, *args, env=env).stdout)
+        self.assertEqual(result["translated_units"], 6)
+        paths = result["changed"]
+        self.assertEqual(len(paths), 12)
+        originals = {path: (checkout / path).read_bytes() for path in paths}
+        for index in range(6):
+            self.assertEqual(json.loads((checkout / f"output/{index}.json").read_text()), [f"Hallo {index}"])
+        records = self.command(checkout, "git", "ls-tree", "-r", "--name-only", "refs/l10n/checkpoints").stdout.splitlines()
+        self.assertEqual(len(records), 6)
+        (checkout / "input/0.json").write_text('["Hello REJECT"]')
+        (checkout / "input/1.json").write_text('["Hello fresh"]')
+        failure = self.command(checkout, "l10n", "translate", "--jobs", "2", "--checkpoint", str(program), env=env, check=False)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn("repository validation command rejected output/0.json", failure.stderr)
+        self.assertEqual({path: (checkout / path).read_bytes() for path in paths}, originals)
+        records = self.command(checkout, "git", "ls-tree", "-r", "--name-only", "refs/l10n/checkpoints").stdout.splitlines()
+        self.assertEqual(len(records), 7)  # Only the other, validated in-flight file was added.
+        self.assertEqual(len(list((checkout / ".l10n/cache").glob("*.json"))), 7)
+        (checkout / "input/0.json").write_text('["Hello 0"]')
+        before = len(self.calls)
+        replay = json.loads(self.command(checkout, *args).stdout)
+        self.assertEqual(replay["translated_units"], 0)
+        self.assertEqual(replay["cached_units"], 1)
+        self.assertEqual(replay["skipped"], 5)
+        self.assertEqual(len(self.calls), before)
+        self.assertEqual(json.loads((checkout / "output/1.json").read_text()), ["Hallo fresh"])
+
     def test_cancelled_run_durably_checkpoints_completed_files(self):
-        self.write("z/source.txt", "Wait for cancellation")
-        self.write("L10N.md", "---\nsources: {'source.txt': 'de.txt', 'z/source.txt': 'z/de.txt'}\ntargets: [de]\n---\n")
+        self.write("a/source.txt", "Wait for cancellation")
+        self.write("L10N.md", "---\nsources: {'a/source.txt': 'a/de.txt', 'source.txt': 'de.txt'}\ntargets: [de]\n---\n")
         self.git("add", ".")
         self.commit("add cancellation fixture")
         self.git("push", "--quiet", "origin", "main")
@@ -268,10 +322,15 @@ class RecoveryTest(unittest.TestCase):
         with (checkout / "L10N.md").open("a") as file:
             file.write("\nRuntime guidance only\n")
         env = dict(self.env, L10N_API_KEY="fixture-not-a-secret")
-        process = subprocess.Popen(["l10n", "translate", "--checkpoint", str(CHECKPOINT)],
+        process = subprocess.Popen(["l10n", "translate", "--jobs", "2", "--checkpoint", str(CHECKPOINT)],
                                    cwd=checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            self.assertTrue(self.blocked.wait(15), "second source never started")
+            self.assertTrue(self.blocked.wait(15), "first source never started")
+            # The second file must be durable while the first is still blocked.
+            deadline = time.monotonic() + 15
+            while not self.command(checkout, "git", "ls-remote", "origin", "refs/heads/l10n/translations-checkpoints").stdout:
+                self.assertLess(time.monotonic(), deadline, "completed file was not checkpointed independently")
+                time.sleep(0.02)
             process.terminate()
             process.communicate(timeout=10)
         finally:
@@ -294,8 +353,8 @@ class RecoveryTest(unittest.TestCase):
         shutil.rmtree(checkout)
         checkout = self.fresh_checkout()
         # No Actions cache or open PR, and no provider credential. Keep exactly
-        # the first source and its original runtime guidance for this replay.
-        config = (checkout / "L10N.md").read_text().replace(", 'z/source.txt': 'z/de.txt'", "")
+        # the completed source and its original runtime guidance for this replay.
+        config = (checkout / "L10N.md").read_text().replace("'a/source.txt': 'a/de.txt', ", "")
         (checkout / "L10N.md").write_text(config + "\nRuntime guidance only\n")
         self.command(checkout, "python3", str(CHECKPOINT), "restore")
         before = len(self.calls)

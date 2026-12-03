@@ -19,6 +19,9 @@ inputs:
   cache:
     description: Also use Struo's configured remote cache; GitHub Actions translation memory is always enabled
     default: 'true'
+  jobs:
+    description: Maximum number of files translated concurrently; validation and checkpoints remain serialized
+    default: '1'
   branch:
     description: Dedicated automation branch; do not edit it manually
     default: l10n/translations
@@ -65,9 +68,12 @@ runs:
         L10N_USE_CACHE: ${{ inputs.cache }}
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
+        L10N_JOBS: ${{ inputs.jobs }}
       run: |
         args=()
         if [[ "$L10N_USE_CACHE" == true ]]; then args+=(--cache); fi
+        # Keep the default compatible with consumers pinning an older CLI.
+        if [[ "$L10N_JOBS" != 1 ]]; then args+=(--jobs "$L10N_JOBS"); fi
         if jq -e '.retired_all' .l10n/pending.json >/dev/null; then
           printf '{"changed":[]}\n' > .l10n/report.json
         else

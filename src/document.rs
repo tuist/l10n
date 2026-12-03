@@ -63,7 +63,11 @@ impl Document {
                         let end = header[..header.len().saturating_sub(1)]
                             .rfind("---")
                             .context("missing frontmatter delimiter")?;
-                        ranges.push(first..end);
+                        // Keep the closing delimiter's line break outside model-controlled text.
+                        let end = first + header[first..end].trim_end_matches(['\r', '\n']).len();
+                        if first < end {
+                            ranges.push(first..end);
+                        }
                     }
                 }
                 let mut code = false;
@@ -627,9 +631,19 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
         }
         counts
     };
+    let expected = tokens(source);
+    let actual = tokens(output);
+    let missing: usize = expected
+        .iter()
+        .map(|(token, count)| count.saturating_sub(*actual.get(token).unwrap_or(&0)))
+        .sum();
+    let unexpected: usize = actual
+        .iter()
+        .map(|(token, count)| count.saturating_sub(*expected.get(token).unwrap_or(&0)))
+        .sum();
     ensure!(
-        tokens(source) == tokens(output),
-        "translation changed placeholders, code, or URLs"
+        expected == actual,
+        "translation changed placeholders, code, or URLs ({missing} missing, {unexpected} unexpected protected tokens); copy source tokens exactly and remove tokens not present in the source"
     );
     Ok(())
 }

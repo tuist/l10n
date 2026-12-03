@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -21,7 +21,7 @@ struct Provider {
 }
 
 impl Provider {
-    fn new(reply: impl Fn(&[String], usize) -> Vec<String> + Send + 'static) -> Self {
+    fn new(reply: impl Fn(&[String], usize) -> Vec<String> + Send + Sync + 'static) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -29,20 +29,40 @@ impl Provider {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = thread::spawn(move || {
-            while !stopped.load(Ordering::Relaxed) {
-                if let Some(mut request) = server.recv_timeout(Duration::from_millis(50)).unwrap() {
-                    assert_eq!(request.url(), "/chat/completions");
-                    let input: Value = serde_json::from_reader(request.as_reader()).unwrap();
-                    let units: Vec<String> =
-                        serde_json::from_str(input["messages"][1]["content"].as_str().unwrap())
-                            .unwrap();
-                    let index = captured.lock().unwrap().len();
-                    let output = reply(&units, index);
-                    captured.lock().unwrap().push(input);
-                    // Timeout tests deliberately disconnect before the response.
-                    let _ = request.respond(Response::from_string(json!({"choices":[{"finish_reason":"stop","message":{"content":serde_json::to_string(&output).unwrap()}}]}).to_string()).with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap()));
+            thread::scope(|scope| {
+                while !stopped.load(Ordering::Relaxed) {
+                    if let Some(mut request) =
+                        server.recv_timeout(Duration::from_millis(50)).unwrap()
+                    {
+                        assert_eq!(request.url(), "/chat/completions");
+                        let input: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                        let units: Vec<String> =
+                            serde_json::from_str(input["messages"][1]["content"].as_str().unwrap())
+                                .unwrap();
+                        let index = {
+                            let mut requests = captured.lock().unwrap();
+                            let index = requests.len();
+                            requests.push(input);
+                            index
+                        };
+                        let reply = &reply;
+                        scope.spawn(move || {
+                            let output = reply(&units, index);
+                            let body = json!({"choices": [{
+                                "finish_reason": "stop",
+                                "message": {"content": serde_json::to_string(&output).unwrap()},
+                            }]});
+                            let response = Response::from_string(body.to_string()).with_header(
+                                "Content-Type: application/json"
+                                    .parse::<tiny_http::Header>()
+                                    .unwrap(),
+                            );
+                            // Timeout tests deliberately disconnect before the response.
+                            let _ = request.respond(response);
+                        });
+                    }
                 }
-            }
+            })
         });
         Self {
             url,
@@ -107,6 +127,101 @@ fn german(units: &[String], _: usize) -> Vec<String> {
 }
 fn config(root: &Path) {
     write(root,"L10N.md","---\nsource_language: en\nmodel: test-model\nsources:\n  'docs/**/*.md': 'i18n/{locale}/{relpath}'\n  'messages.json': 'messages/{locale}.json'\ntargets: [de]\n---\nKeep Tuist unchanged.\n");
+}
+
+#[test]
+fn bounded_parallel_files_preserve_outputs_and_credential_free_replay() {
+    let root = TempDir::new().unwrap();
+    config(root.path());
+    for index in 0..5 {
+        write(
+            root.path(),
+            &format!("docs/{index}.md"),
+            &format!("Hello {index} {{name}}\n"),
+        );
+    }
+    // Each pair must reach the provider together; a sequential implementation
+    // cannot satisfy the gate. The unpaired fifth file exercises queue draining.
+    let state = Arc::new((Mutex::new((0, 0, 0)), Condvar::new()));
+    let observed = state.clone();
+    let provider = Provider::new(move |units, index| {
+        let (state, ready) = &*observed;
+        let mut state = state.lock().unwrap();
+        state.0 += 1;
+        state.1 += 1;
+        state.2 = state.2.max(state.1);
+        ready.notify_all();
+        if index < 4 {
+            state = ready
+                .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                    state.0 < (index / 2 + 1) * 2
+                })
+                .unwrap()
+                .0;
+        }
+        let paired = index >= 4 || state.0 >= (index / 2 + 1) * 2;
+        state.1 -= 1;
+        if paired {
+            german(units, index)
+        } else {
+            vec![]
+        }
+    });
+    let summary = success(run(
+        root.path(),
+        Some(&provider),
+        &["translate", "--jobs", "2"],
+    ));
+    assert_eq!(state.0.lock().unwrap().2, 2);
+    assert_eq!(provider.count(), 5);
+    assert_eq!(summary["translated_units"], 5);
+    let expected_paths = (0..5)
+        .flat_map(|index| {
+            [
+                format!("i18n/de/{index}.md"),
+                format!(".10n/docs/{index}.md/de.lock"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(summary["changed"], json!(expected_paths));
+    for index in 0..5 {
+        let output = root.path().join(format!("i18n/de/{index}.md"));
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            format!("Hallo {index} {{name}}\n")
+        );
+        fs::remove_file(output).unwrap();
+    }
+    let replay = || {
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .arg("-C")
+            .arg(root.path())
+            .args(["translate", "--jobs", "3"])
+            .env("L10N_API_URL", &provider.url)
+            .env_remove("L10N_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GITHUB_OUTPUT")
+            .output()
+            .unwrap()
+    };
+    let restored = success(replay());
+    assert_eq!(restored["cached_units"], 5);
+    assert_eq!(restored["translated_units"], 0);
+    for index in 0..5 {
+        assert_eq!(
+            fs::read_to_string(root.path().join(format!("i18n/de/{index}.md"))).unwrap(),
+            format!("Hallo {index} {{name}}\n")
+        );
+    }
+    let noop = success(replay());
+    assert_eq!(noop["changed"], json!([]));
+    assert_eq!(noop["skipped"], 5);
+    assert_eq!(provider.count(), 5);
+    assert!(
+        !run(root.path(), Some(&provider), &["translate", "--jobs", "0"])
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -378,9 +493,12 @@ fn validation_retries_and_failed_runs_leave_outputs_and_locks_untouched() {
         "source.json",
         r#"{"message":"Welcome {name}"}"#,
     );
-    let invalid = Provider::new(|_, _| vec!["".into()]);
+    let invalid = Provider::new(|_, _| vec!["Willkommen {name} `PRIVATE_CODE_SENTINEL`".into()]);
     let failure = run(root.path(), Some(&invalid), &["translate"]);
     assert!(!failure.status.success());
+    let diagnostic = String::from_utf8_lossy(&failure.stderr);
+    assert!(diagnostic.contains("0 missing, 1 unexpected protected tokens"));
+    assert!(!diagnostic.contains("PRIVATE_CODE_SENTINEL"));
     assert_eq!(fs::read(root.path().join("de.json")).unwrap(), before);
     assert_eq!(
         fs::read(root.path().join(".10n/source.json/de.lock")).unwrap(),
@@ -817,11 +935,27 @@ fn retains_json_frontmatter_for_tuist_documentation() {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("JSON frontmatter"));
     assert!(!root.path().join("de.md").exists());
-    let provider = Provider::new(german);
+    // Valid JSON need not end with a newline. Delimiters belong to the renderer.
+    let provider = Provider::new(|units, index| {
+        german(units, index)
+            .into_iter()
+            .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+            .collect()
+    });
     success(run(root.path(), Some(&provider), &["translate"]));
     assert_eq!(
         fs::read_to_string(root.path().join("de.md")).unwrap(),
         "---\n{\"title\":\"Hallo\",\"order\":7}\n---\n# Willkommen\n"
+    );
+    write(
+        root.path(),
+        "source.md",
+        "---\r\n{\"title\":\"Hello\",\"order\":7}\r\n---\r\n# Welcome\r\n",
+    );
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.md")).unwrap(),
+        "---\r\n{\"title\":\"Hallo\",\"order\":7}\r\n---\r\n# Willkommen\r\n"
     );
 }
 

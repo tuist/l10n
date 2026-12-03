@@ -11,6 +11,10 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 
 #[derive(Default, Serialize)]
@@ -64,6 +68,7 @@ pub fn translate(
     remote_cache: bool,
     locale_filter: Option<&str>,
     checkpoint: Option<&Path>,
+    jobs: usize,
 ) -> Result<Summary> {
     let existing_locks = locks::all(root)?;
     for item in plan {
@@ -78,9 +83,12 @@ pub fn translate(
     }
     let provider = Provider::new()?;
     let cache = Cache::new(root, remote_cache);
-    let mut summary = Summary::default();
-    let mut pending = Vec::new();
-    for item in plan {
+    // Validators temporarily write into the shared repository, and checkpoint
+    // programs may publish to a shared Git ref. Neither may overlap locally.
+    let persistence = Mutex::new(());
+    let translate_file = |item: &Item| -> Result<_> {
+        let mut summary = Summary::default();
+        let mut pending = Vec::new();
         let source = fs::read_to_string(safe_path(root, &item.source)?)?;
         let validators = item
             .validation
@@ -112,7 +120,7 @@ pub fn translate(
                 if entry.hash == tree["root"]["hash"] {
                     // Preserve external edits without blessing them as a new generated baseline.
                     summary.skipped += 1;
-                    continue;
+                    return Ok((summary, pending));
                 }
                 ensure!(
                     entry.output_hash == actual,
@@ -215,6 +223,7 @@ pub fn translate(
                     }
                 }
                 let rendered = doc.render(&values).and_then(|rendered| {
+                    let _guard = persistence.lock().unwrap();
                     validate_command(root, item, &rendered)?;
                     Ok(rendered)
                 });
@@ -245,6 +254,7 @@ pub fn translate(
             }
         }
         let output = accepted.context("no accepted translation")?;
+        let _guard = persistence.lock().unwrap();
         for (key, text) in keys.iter().zip(&translated) {
             cache.put(key, text.as_deref().unwrap())?;
         }
@@ -283,6 +293,47 @@ pub fn translate(
             lock_path,
             Some(format!("{}\n", serde_json::to_string_pretty(&entry)?).into_bytes()),
         ));
+        Ok((summary, pending))
+    };
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let mut completed = std::thread::scope(|scope| {
+        let workers = (0..jobs.min(plan.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut completed = Vec::new();
+                    while !failed.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = plan.get(index) else {
+                            break;
+                        };
+                        let result = translate_file(item);
+                        if result.is_err() {
+                            // Let in-flight files finish and checkpoint, but start no new work.
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        completed.push((index, result));
+                    }
+                    completed
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("translation worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    // Keep reports and final writes in plan order, independent of completion order.
+    completed.sort_by_key(|(index, _)| *index);
+    let mut summary = Summary::default();
+    let mut pending = Vec::new();
+    for (_, result) in completed {
+        let (file, writes) = result?;
+        summary.changed.extend(file.changed);
+        summary.skipped += file.skipped;
+        summary.translated_units += file.translated_units;
+        summary.cached_units += file.cached_units;
+        pending.extend(writes);
     }
     // Retire outputs only when the source was deleted, not for a locale-filtered run or a changed mapping.
     for (lock_path, locale, entry) in existing_locks {

@@ -35,6 +35,9 @@ enum Command {
         /// Use Struo's configured cache, including Tuist, for translation memory
         #[arg(long)]
         cache: bool,
+        /// Maximum number of files translated concurrently
+        #[arg(long, default_value = "1")]
+        jobs: std::num::NonZeroUsize,
         /// Run this program with each validated file checkpoint as JSON on stdin
         #[arg(long)]
         checkpoint: Option<PathBuf>,
@@ -66,6 +69,7 @@ fn run() -> Result<()> {
         Command::Translate {
             locale,
             cache,
+            jobs,
             checkpoint,
         } => {
             let plan = config::plan(&root, locale.as_deref())?;
@@ -78,6 +82,7 @@ fn run() -> Result<()> {
                 cache,
                 locale.as_deref(),
                 checkpoint.as_deref(),
+                jobs.get(),
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
