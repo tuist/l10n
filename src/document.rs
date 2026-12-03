@@ -193,7 +193,18 @@ impl Document {
         if matches!(self.content, Content::Po { .. }) {
             validate_po(source, output)
         } else {
-            validate_tokens(source, output)
+            validate_tokens(source, output).and_then(|()| {
+                if matches!(self.format.as_str(), "md" | "markdown") {
+                    if let Content::Ranges { source, ranges } = &self.content {
+                        // Validate in context: an isolated fragment can parse differently.
+                        // Reject only this unit before it discards valid neighboring work.
+                        let mut candidate = source.clone();
+                        candidate.replace_range(ranges[index].clone(), output);
+                        self.validate(&candidate)?;
+                    }
+                }
+                Ok(())
+            })
         }
         .with_context(|| format!("invalid translation unit {}", index + 1))
     }

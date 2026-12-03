@@ -979,6 +979,36 @@ fn reports_standard_finish_reasons_without_logging_untrusted_provider_values() {
 }
 
 #[test]
+fn markdown_retries_preserve_valid_neighboring_translations() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nretries: 1\n---\n",
+    );
+    write(
+        root.path(),
+        "source.md",
+        "# Hello\n\nRead [Welcome](https://example.com) and **world**.\n",
+    );
+    let provider = Provider::new(|units, index| {
+        german(units, index)
+            .into_iter()
+            .map(|text| match (index, text.as_str()) {
+                (0, "Hallo") => "**Hallo**".into(),
+                (_, "Lesen ") if index > 0 => "Siehe ".into(),
+                _ => text,
+            })
+            .collect()
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.md")).unwrap(),
+        "# Hallo\n\nLesen [Willkommen](https://example.com) and **Welt**.\n"
+    );
+}
+
+#[test]
 fn retains_json_frontmatter_for_tuist_documentation() {
     let root = TempDir::new().unwrap();
     write(root.path(), "L10N.md", "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nfrontmatter: translate\nretries: 0\n---\n");
