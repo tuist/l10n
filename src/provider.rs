@@ -116,9 +116,17 @@ impl Provider {
             .context("provider did not return a response")?
             .json()
             .context("provider returned invalid JSON")?;
+        // Only log standard protocol values, never arbitrary provider response text.
+        let finish_reason = match value["choices"][0]["finish_reason"].as_str() {
+            Some(
+                reason @ ("stop" | "length" | "content_filter" | "tool_calls" | "function_call"),
+            ) => reason,
+            Some(_) => "unrecognized",
+            None => "missing or invalid",
+        };
         ensure!(
-            value["choices"][0]["finish_reason"].as_str() == Some("stop"),
-            "provider did not finish translation (truncated or refused)"
+            finish_reason == "stop",
+            "provider did not finish translation (finish_reason: {finish_reason})"
         );
         let content = value["choices"][0]["message"]["content"]
             .as_str()

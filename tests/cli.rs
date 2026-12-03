@@ -22,6 +22,13 @@ struct Provider {
 
 impl Provider {
     fn new(reply: impl Fn(&[String], usize) -> Vec<String> + Send + Sync + 'static) -> Self {
+        Self::with_finish_reason(json!("stop"), reply)
+    }
+
+    fn with_finish_reason(
+        finish_reason: Value,
+        reply: impl Fn(&[String], usize) -> Vec<String> + Send + Sync + 'static,
+    ) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -46,10 +53,11 @@ impl Provider {
                             index
                         };
                         let reply = &reply;
+                        let finish_reason = &finish_reason;
                         scope.spawn(move || {
                             let output = reply(&units, index);
                             let body = json!({"choices": [{
-                                "finish_reason": "stop",
+                                "finish_reason": finish_reason,
                                 "message": {"content": serde_json::to_string(&output).unwrap()},
                             }]});
                             let response = Response::from_string(body.to_string()).with_header(
@@ -908,6 +916,66 @@ fn translates_yaml_and_frontmatter_without_changing_keys_or_types() {
         "---\ntitle: Hallo\norder: 7\npublished: true\n---\n# Willkommen\n"
     );
     assert_eq!(fs::read_to_string(root.path().join("nimble-de.md")).unwrap(),"%{\n  title: \"Hallo\",\n  slug: \"Hello\",\n  order: 3,\n  highlights: [%{title: \"Willkommen\", icon: \"Hello\"}]\n}\n---\n\n# Willkommen\n");
+}
+
+#[test]
+fn preserves_phoenix_component_tags_and_translates_their_visible_prose() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nretries: 0\n---\n",
+    );
+    let source = "# Hello\n\n```heex\n<.example title=\"\n```\n\nRead <.localized_link href=\"/Hello?a=>b\" data={%{label: \"Hello >\"}}>Hello world</.localized_link> for More.\n\n<.release_status\n status={@release_status} locale={@locale} />\n\nRead <span title=\"Hello\">Hello</span>.\n";
+    write(root.path(), "source.md", source);
+    let provider = Provider::new(|units, index| {
+        german(units, index)
+            .into_iter()
+            .map(|text| {
+                text.replace("localized_link", "translated_link")
+                    .replace("release_status", "translated_status")
+            })
+            .collect()
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.md")).unwrap(),
+        "# Hallo\n\n```heex\n<.example title=\"\n```\n\nLesen <.localized_link href=\"/Hello?a=>b\" data={%{label: \"Hello >\"}}>Hallo Welt</.localized_link> for Mehr.\n\n<.release_status\n status={@release_status} locale={@locale} />\n\nLesen <span title=\"Hello\">Hallo</span>.\n"
+    );
+    let count = provider.count();
+    let replay = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(replay["skipped"], 1);
+    assert_eq!(provider.count(), count);
+}
+
+#[test]
+fn reports_standard_finish_reasons_without_logging_untrusted_provider_values() {
+    for (reason, expected) in [
+        (json!("length"), "length"),
+        (json!("content_filter"), "content_filter"),
+        (json!("tool_calls"), "tool_calls"),
+        (json!("function_call"), "function_call"),
+        (json!("PRIVATE_PROVIDER_VALUE"), "unrecognized"),
+        (Value::Null, "missing or invalid"),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nretries: 0\n---\n",
+        );
+        write(root.path(), "source.md", "Hello\n");
+        let provider = Provider::with_finish_reason(reason, german);
+        let output = run(root.path(), Some(&provider), &["translate"]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(&format!("finish_reason: {expected}")),
+            "{error}"
+        );
+        assert!(!error.contains("PRIVATE_PROVIDER_VALUE"), "{error}");
+        assert!(!root.path().join("de.md").exists());
+    }
 }
 
 #[test]

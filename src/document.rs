@@ -70,6 +70,7 @@ impl Document {
                         }
                     }
                 }
+                let mut text_ranges = Vec::new();
                 let mut code = false;
                 let mut autolink = false;
                 for (event, range) in Parser::new_ext(
@@ -92,14 +93,33 @@ impl Document {
                             )
                         }
                         Event::End(TagEnd::Link) => autolink = false,
-                        Event::Text(_)
-                            if !code
-                                && !autolink
-                                && body[range.clone()].chars().any(char::is_alphanumeric) =>
-                        {
-                            ranges.push(range.start + offset..range.end + offset)
-                        }
+                        Event::Text(_) if !code && !autolink => text_ranges.push(range),
                         _ => {}
+                    }
+                }
+                // Phoenix component tags are not standard HTML to the Markdown parser.
+                // Exclude their syntax, but retain child prose and surrounding text.
+                let components = component_tags(body, &text_ranges)?;
+                for range in text_ranges {
+                    let mut start = range.start;
+                    for tag in &components {
+                        if tag.end <= start {
+                            continue;
+                        }
+                        if tag.start >= range.end {
+                            break;
+                        }
+                        if start < tag.start
+                            && body[start..tag.start].chars().any(char::is_alphanumeric)
+                        {
+                            ranges.push(start + offset..tag.start + offset);
+                        }
+                        start = tag.end.min(range.end);
+                    }
+                    if start < range.end
+                        && body[start..range.end].chars().any(char::is_alphanumeric)
+                    {
+                        ranges.push(start + offset..range.end + offset);
                     }
                 }
                 ranges.sort_by_key(|r| r.start);
@@ -406,6 +426,46 @@ impl Document {
         }
         Ok(())
     }
+}
+
+fn component_tags(body: &str, text_ranges: &[Range<usize>]) -> Result<Vec<Range<usize>>> {
+    let mut tags: Vec<Range<usize>> = Vec::new();
+    let opening = Regex::new(r"</?\.[A-Za-z_][A-Za-z0-9_.-]*(?:[\s/>])")?;
+    for tag in opening.find_iter(body) {
+        if !text_ranges.iter().any(|range| range.contains(&tag.start()))
+            || tags
+                .last()
+                .is_some_and(|previous| tag.start() < previous.end)
+        {
+            continue;
+        }
+        let mut quote = None;
+        let mut escaped = false;
+        let mut braces = 0usize;
+        for (index, character) in body[tag.start()..].char_indices() {
+            if let Some(delimiter) = quote {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == delimiter {
+                    quote = None;
+                }
+                continue;
+            }
+            match character {
+                '\'' | '"' => quote = Some(character),
+                '{' => braces += 1,
+                '}' => braces = braces.saturating_sub(1),
+                '>' if braces == 0 => {
+                    tags.push(tag.start()..tag.start() + index + 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(tags)
 }
 
 fn markdown_parts(text: &str) -> Result<(&str, &str, bool)> {
