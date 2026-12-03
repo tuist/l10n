@@ -117,16 +117,27 @@ impl Provider {
             .json()
             .context("provider returned invalid JSON")?;
         // Only log standard protocol values, never arbitrary provider response text.
-        let finish_reason = match value["choices"][0]["finish_reason"].as_str() {
-            Some(
-                reason @ ("stop" | "length" | "content_filter" | "tool_calls" | "function_call"),
-            ) => reason,
-            Some(_) => "unrecognized",
-            None => "missing or invalid",
+        let finish_reason = match value["choices"][0].get("finish_reason") {
+            Some(Value::String(reason))
+                if matches!(
+                    reason.as_str(),
+                    "stop" | "length" | "content_filter" | "tool_calls" | "function_call"
+                ) =>
+            {
+                reason.as_str()
+            }
+            Some(Value::String(_)) => "unrecognized",
+            Some(Value::Null) => "null",
+            Some(_) => "invalid type",
+            None => "missing",
         };
         ensure!(
             finish_reason == "stop",
-            "provider did not finish translation (finish_reason: {finish_reason})"
+            "provider did not finish translation (finish_reason: {finish_reason}; choices: {}; text_present: {}; refusal_present: {}; error_present: {})",
+            value["choices"].as_array().map_or_else(|| "missing or invalid".into(), |choices| choices.len().to_string()),
+            value["choices"][0]["message"]["content"].as_str().is_some_and(|text| !text.is_empty()),
+            !value["choices"][0]["message"]["refusal"].is_null(),
+            !value["error"].is_null(),
         );
         let content = value["choices"][0]["message"]["content"]
             .as_str()

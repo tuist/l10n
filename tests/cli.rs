@@ -22,13 +22,15 @@ struct Provider {
 
 impl Provider {
     fn new(reply: impl Fn(&[String], usize) -> Vec<String> + Send + Sync + 'static) -> Self {
-        Self::with_finish_reason(json!("stop"), reply)
+        Self::with_response(move |units, index| {
+            json!({"choices": [{
+                "finish_reason": "stop",
+                "message": {"content": serde_json::to_string(&reply(units, index)).unwrap()},
+            }]})
+        })
     }
 
-    fn with_finish_reason(
-        finish_reason: Value,
-        reply: impl Fn(&[String], usize) -> Vec<String> + Send + Sync + 'static,
-    ) -> Self {
+    fn with_response(reply: impl Fn(&[String], usize) -> Value + Send + Sync + 'static) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -53,13 +55,8 @@ impl Provider {
                             index
                         };
                         let reply = &reply;
-                        let finish_reason = &finish_reason;
                         scope.spawn(move || {
-                            let output = reply(&units, index);
-                            let body = json!({"choices": [{
-                                "finish_reason": finish_reason,
-                                "message": {"content": serde_json::to_string(&output).unwrap()},
-                            }]});
+                            let body = reply(&units, index);
                             let response = Response::from_string(body.to_string()).with_header(
                                 "Content-Type: application/json"
                                     .parse::<tiny_http::Header>()
@@ -950,14 +947,28 @@ fn preserves_phoenix_component_tags_and_translates_their_visible_prose() {
 
 #[test]
 fn reports_standard_finish_reasons_without_logging_untrusted_provider_values() {
-    for (reason, expected) in [
+    let standard = [
         (json!("length"), "length"),
         (json!("content_filter"), "content_filter"),
         (json!("tool_calls"), "tool_calls"),
         (json!("function_call"), "function_call"),
         (json!("PRIVATE_PROVIDER_VALUE"), "unrecognized"),
-        (Value::Null, "missing or invalid"),
-    ] {
+        (Value::Null, "null"),
+        (json!(7), "invalid type"),
+    ]
+    .into_iter()
+    .map(|(reason, expected)| (
+        json!({"choices": [{"finish_reason": reason, "message": {"content": "[\"PRIVATE_PROVIDER_VALUE\"]"}}]}),
+        format!("finish_reason: {expected}; choices: 1; text_present: true; refusal_present: false; error_present: false"),
+    ));
+    let malformed = [
+        (json!({"error": {"message": "PRIVATE_PROVIDER_VALUE"}}), "finish_reason: missing; choices: missing or invalid; text_present: false; refusal_present: false; error_present: true"),
+        (json!({"choices": []}), "finish_reason: missing; choices: 0; text_present: false; refusal_present: false; error_present: false"),
+        (json!({"choices": [{"message": {"content": "PRIVATE_PROVIDER_VALUE", "refusal": "PRIVATE_PROVIDER_VALUE"}}]}), "finish_reason: missing; choices: 1; text_present: true; refusal_present: true; error_present: false"),
+    ]
+    .into_iter()
+    .map(|(response, expected)| (response, expected.to_owned()));
+    for (response, expected) in standard.chain(malformed) {
         let root = TempDir::new().unwrap();
         write(
             root.path(),
@@ -965,14 +976,11 @@ fn reports_standard_finish_reasons_without_logging_untrusted_provider_values() {
             "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nretries: 0\n---\n",
         );
         write(root.path(), "source.md", "Hello\n");
-        let provider = Provider::with_finish_reason(reason, german);
+        let provider = Provider::with_response(move |_, _| response.clone());
         let output = run(root.path(), Some(&provider), &["translate"]);
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            error.contains(&format!("finish_reason: {expected}")),
-            "{error}"
-        );
+        assert!(error.contains(&expected), "{error}");
         assert!(!error.contains("PRIVATE_PROVIDER_VALUE"), "{error}");
         assert!(!root.path().join("de.md").exists());
     }
