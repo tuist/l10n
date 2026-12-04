@@ -31,6 +31,13 @@ impl Provider {
     }
 
     fn with_response(reply: impl Fn(&[String], usize) -> Value + Send + Sync + 'static) -> Self {
+        Self::with_response_headers(reply, Vec::new())
+    }
+
+    fn with_response_headers(
+        reply: impl Fn(&[String], usize) -> Value + Send + Sync + 'static,
+        headers: Vec<tiny_http::Header>,
+    ) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -55,6 +62,7 @@ impl Provider {
                             index
                         };
                         let reply = &reply;
+                        let headers = &headers;
                         scope.spawn(move || {
                             let body = reply(&units, index);
                             let response = Response::from_string(body.to_string()).with_header(
@@ -62,6 +70,9 @@ impl Provider {
                                     .parse::<tiny_http::Header>()
                                     .unwrap(),
                             );
+                            let response = headers.iter().fold(response, |response, header| {
+                                response.with_header(header.clone())
+                            });
                             // Timeout tests deliberately disconnect before the response.
                             let _ = request.respond(response);
                         });
@@ -943,6 +954,63 @@ fn preserves_phoenix_component_tags_and_translates_their_visible_prose() {
     let replay = success(run(root.path(), Some(&provider), &["translate"]));
     assert_eq!(replay["skipped"], 1);
     assert_eq!(provider.count(), count);
+}
+
+#[test]
+fn atlas_correlation_is_allowlisted_and_does_not_change_retry_feedback() {
+    let digest = "0123456789abcdef".repeat(4);
+    for header in [digest.as_str(), "PRIVATE_HEADER_SENTINEL", &"a".repeat(65)] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nretries: 1\n---\n",
+        );
+        write(root.path(), "source.md", "Hello\n");
+        let provider = Provider::with_response_headers(
+            |units, index| {
+                if index == 0 {
+                    json!({"choices": [{"finish_reason": null, "message": {"content": null}}]})
+                } else {
+                    json!({"choices": [{"finish_reason": "stop", "message": {"content": serde_json::to_string(units).unwrap()}}]})
+                }
+            },
+            vec![
+                format!("x-atlas-inference-id: {header}").parse().unwrap(),
+                "x-private: PRIVATE_HEADER_SENTINEL".parse().unwrap(),
+            ],
+        );
+        let output = run(root.path(), Some(&provider), &["translate"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(provider.count(), 2);
+        assert_eq!(
+            fs::read_to_string(root.path().join("de.md")).unwrap(),
+            "Hello\n"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("PRIVATE_HEADER_SENTINEL"), "{stderr}");
+        assert_eq!(
+            stderr.contains("Atlas completion response:"),
+            header == digest
+        );
+        if header == digest {
+            assert!(
+                stderr.contains(&format!(
+                    "correlation_id={digest}; status=200; output=\"de.md\""
+                )),
+                "{stderr}"
+            );
+        }
+        let requests = provider.requests.lock().unwrap();
+        let feedback = requests[1]["messages"][2]["content"].as_str().unwrap();
+        assert!(!feedback.contains("correlation"));
+        assert!(!feedback.contains(&digest));
+        assert!(feedback.contains("provider did not finish translation (finish_reason: null; choices: 1; text_present: false; refusal_present: false; error_present: false)"));
+    }
 }
 
 #[test]

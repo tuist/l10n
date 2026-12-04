@@ -101,6 +101,25 @@ impl Provider {
                     )
                 })?;
             let status = current.status();
+            // Atlas returns a digest, not the caller-controlled request ID. Never
+            // echo arbitrary headers, and keep correlation out of retry feedback.
+            if let Some(id) = current
+                .headers()
+                .get("x-atlas-inference-id")
+                .and_then(|value| value.to_str().ok())
+                .filter(|id| {
+                    id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
+                eprintln!(
+                    "Atlas completion response: correlation_id={id}; status={}; output={:?}",
+                    status.as_u16(),
+                    item.output
+                );
+            }
             if (status.as_u16() == 429 || status.is_server_error()) && attempt < 2 {
                 std::thread::sleep(Duration::from_secs(1 << attempt));
                 continue;
