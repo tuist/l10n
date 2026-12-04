@@ -181,6 +181,7 @@ pub fn translate(
                     .filter_map(|(i, v)| v.is_none().then_some(i))
                     .collect::<Vec<_>>();
                 let mut start = 0;
+                let mut invalid = None;
                 while start < missing.len() {
                     let mut end = start;
                     let mut bytes = 0;
@@ -193,22 +194,28 @@ pub fn translate(
                         .iter()
                         .map(|i| doc.units[*i].clone())
                         .collect::<Vec<_>>();
-                    let output = provider.translate(item, &units, feedback.as_deref())?;
-                    summary.translated_units += output.len();
-                    let mut invalid = None;
-                    for (index, text) in missing[start..end].iter().zip(output) {
-                        // Keep valid pieces on both sides of a rejection for the next attempt.
-                        match doc.validate_unit(*index, &text) {
-                            Ok(()) => translated[*index] = Some(text),
-                            Err(error) => {
-                                invalid.get_or_insert(error);
+                    match provider.translate(item, &units, feedback.as_deref()) {
+                        Ok(output) => {
+                            summary.translated_units += output.len();
+                            for (index, text) in missing[start..end].iter().zip(output) {
+                                // Keep valid pieces on both sides of a rejection for the next attempt.
+                                match doc.validate_unit(*index, &text) {
+                                    Ok(()) => translated[*index] = Some(text),
+                                    Err(error) => {
+                                        invalid.get_or_insert(error);
+                                    }
+                                }
                             }
                         }
+                        Err(error) => {
+                            invalid.get_or_insert(error);
+                        }
                     }
-                    if let Some(error) = invalid {
-                        return Err(error);
-                    }
+                    // Attempt every batch before spending another file-level retry.
                     start = end;
+                }
+                if let Some(error) = invalid {
+                    return Err(error);
                 }
                 let values = translated
                     .iter()

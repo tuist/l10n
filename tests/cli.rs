@@ -1085,6 +1085,78 @@ fn markdown_retries_preserve_valid_neighboring_translations() {
 }
 
 #[test]
+fn markdown_keeps_entity_syntax_and_boundary_spaces_outside_translations() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'ja.md'}\ntargets: [ja]\nretries: 0\n---\n",
+    );
+    write(
+        root.path(),
+        "source.md",
+        "Run the **&lt;Component&gt; Release Candidate** workflow.\n",
+    );
+    let provider = Provider::new(|units, _| {
+        units
+            .iter()
+            .map(|unit| match unit.trim() {
+                "Run the" => "実行".into(),
+                "Component" => "コンポーネント".into(),
+                "Release Candidate" => "リリース候補".into(),
+                "workflow." => "ワークフロー。".into(),
+                "&lt;" | "&gt;" => String::new(),
+                other => other.to_owned(),
+            })
+            .collect()
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(root.path().join("ja.md")).unwrap(),
+        "実行 **&lt;コンポーネント&gt; リリース候補** ワークフロー。\n"
+    );
+}
+
+#[test]
+fn retries_give_every_batch_its_initial_attempt_before_repairing_failures() {
+    for incomplete in [false, true] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nretries: 1\n---\n",
+        );
+        let source = (0..125)
+            .map(|i| format!("Hello {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            + "\n";
+        write(root.path(), "source.md", &source);
+        let seen = Mutex::new(std::collections::BTreeSet::new());
+        let provider = Provider::with_response(move |units, index| {
+            let mut translated = german(units, index);
+            for (source, output) in units.iter().zip(&mut translated) {
+                if ["Hello 0", "Hello 40", "Hello 80", "Hello 120"].contains(&source.as_str())
+                    && seen.lock().unwrap().insert(source.clone())
+                {
+                    output.clear();
+                }
+            }
+            if incomplete && translated.iter().any(String::is_empty) {
+                json!({"choices": [{"finish_reason": null, "message": {"content": null}}]})
+            } else {
+                json!({"choices": [{"finish_reason": "stop", "message": {"content": serde_json::to_string(&translated).unwrap()}}]})
+            }
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(
+            fs::read_to_string(root.path().join("de.md")).unwrap(),
+            source.replace("Hello", "Hallo")
+        );
+    }
+}
+
+#[test]
 fn retains_json_frontmatter_for_tuist_documentation() {
     let root = TempDir::new().unwrap();
     write(root.path(), "L10N.md", "---\nsources: {'source.md': 'de.md'}\ntargets: [de]\nfrontmatter: translate\nretries: 0\n---\n");

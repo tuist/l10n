@@ -71,6 +71,7 @@ impl Document {
                     }
                 }
                 let mut text_ranges = Vec::new();
+                let mut literal_ranges = Vec::new();
                 let mut code = false;
                 let mut autolink = false;
                 for (event, range) in Parser::new_ext(
@@ -93,13 +94,22 @@ impl Document {
                             )
                         }
                         Event::End(TagEnd::Link) => autolink = false,
-                        Event::Text(_) if !code && !autolink => text_ranges.push(range),
+                        Event::Text(text) if !code && !autolink => {
+                            if !text.chars().any(char::is_alphanumeric) {
+                                literal_ranges.push(range.clone());
+                            }
+                            text_ranges.push(range);
+                        }
                         _ => {}
                     }
                 }
                 // Phoenix component tags are not standard HTML to the Markdown parser.
                 // Exclude their syntax, but retain child prose and surrounding text.
-                let components = component_tags(body, &text_ranges)?;
+                let mut components = component_tags(body, &text_ranges)?;
+                // Entity spellings can contain letters even when their visible text
+                // is punctuation. Keep those literal spans outside translation units.
+                components.extend(literal_ranges);
+                components.sort_by_key(|range| range.start);
                 for range in text_ranges {
                     let mut start = range.start;
                     for tag in &components {
@@ -123,6 +133,13 @@ impl Document {
                     }
                 }
                 ranges.sort_by_key(|r| r.start);
+                // Boundary whitespace belongs to Markdown syntax, not translated prose.
+                // Keeping it in the source prevents trimmed responses changing delimiters.
+                for range in ranges.iter_mut().filter(|range| range.start >= offset) {
+                    let text = &source[range.clone()];
+                    range.end = range.start + text.trim_end().len();
+                    range.start += text.len() - text.trim_start().len();
+                }
                 units.extend(ranges.iter().map(|r| source[r.clone()].to_owned()));
                 Content::Ranges {
                     source: source.into(),
