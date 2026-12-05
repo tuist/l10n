@@ -72,6 +72,7 @@ impl Document {
                 }
                 let mut text_ranges = Vec::new();
                 let mut literal_ranges = Vec::new();
+                let mut emphasis = Vec::new();
                 let mut code = false;
                 let mut autolink = false;
                 for (event, range) in Parser::new_ext(
@@ -94,6 +95,9 @@ impl Document {
                             )
                         }
                         Event::End(TagEnd::Link) => autolink = false,
+                        Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
+                            emphasis.push(range.start + offset..range.end + offset);
+                        }
                         Event::Text(text) if !code && !autolink => {
                             if !text.chars().any(char::is_alphanumeric) {
                                 literal_ranges.push(range.clone());
@@ -135,10 +139,30 @@ impl Document {
                 ranges.sort_by_key(|r| r.start);
                 // Boundary whitespace belongs to Markdown syntax, not translated prose.
                 // Keeping it in the source prevents trimmed responses changing delimiters.
+                let punctuation = Regex::new(r"^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$")?;
                 for range in ranges.iter_mut().filter(|range| range.start >= offset) {
                     let text = &source[range.clone()];
                     range.end = range.start + text.trim_end().len();
                     range.start += text.len() - text.trim_start().len();
+                    // Punctuation outside emphasis determines delimiter flanking too.
+                    // Keep it literal so independently valid neighboring units compose.
+                    let text = &source[range.clone()];
+                    let mut candidate = range.clone();
+                    for edge in punctuation.find_iter(text) {
+                        if edge.start() == 0 && emphasis.iter().any(|e| e.end == range.start) {
+                            candidate.start += edge.end();
+                        }
+                        if edge.end() == text.len() && emphasis.iter().any(|e| e.start == range.end)
+                        {
+                            candidate.end -= edge.len();
+                        }
+                    }
+                    // Never cut a placeholder or URL into an unprotected partial token.
+                    if candidate != *range
+                        && validate_tokens(text, &source[candidate.clone()]).is_ok()
+                    {
+                        *range = candidate;
+                    }
                 }
                 units.extend(ranges.iter().map(|r| source[r.clone()].to_owned()));
                 Content::Ranges {

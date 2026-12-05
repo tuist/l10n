@@ -1118,6 +1118,49 @@ fn markdown_keeps_entity_syntax_and_boundary_spaces_outside_translations() {
 }
 
 #[test]
+fn markdown_preserves_emphasis_boundary_punctuation_without_splitting_tokens() {
+    for (source, expected, hello) in [
+        ("**Hello**: Read.\n", "**안녕.**: 읽으세요.\n", "안녕."),
+        ("*Hello*: Read.\n", "*안녕.*: 읽으세요.\n", "안녕."),
+        ("~~Hello~~: Read.\n", "~~안녕.~~: 읽으세요.\n", "안녕."),
+        ("Read:(**Hello**)\n", "읽기:(**“안녕”**)\n", "“안녕”"),
+        ("Cafe\u{301}:(**Hello**)\n", "카페:(**“안녕”**)\n", "“안녕”"),
+        ("**Hello**{name}\n", "**안녕**{name}\n", "안녕"),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'ko.md'}\ntargets: [ko]\nretries: 0\n---\n",
+        );
+        write(
+            root.path(),
+            "source.md",
+            &format!("{source}\nHello world.\n"),
+        );
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| match unit.as_str() {
+                    "Hello" => hello.into(),
+                    ": Read." | "Read." => "읽으세요.".into(),
+                    "Read:(" | "Read" => "읽기".into(),
+                    "Cafe\u{301}:(" | "Cafe\u{301}" => "카페".into(),
+                    "Hello world." => "안녕하세요。".into(),
+                    "{name}" => unit.clone(),
+                    other => other.replace("name", "이름"),
+                })
+                .collect()
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(
+            fs::read_to_string(root.path().join("ko.md")).unwrap(),
+            format!("{expected}\n안녕하세요。\n")
+        );
+    }
+}
+
+#[test]
 fn retries_give_every_batch_its_initial_attempt_before_repairing_failures() {
     for incomplete in [false, true] {
         let root = TempDir::new().unwrap();
