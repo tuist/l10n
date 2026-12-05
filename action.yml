@@ -47,6 +47,13 @@ runs:
         path: .l10n/cache
         key: l10n-units-v1-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: l10n-units-v1-${{ runner.os }}-${{ github.job }}-
+    - name: Restore unfinished translation drafts
+      id: drafts
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .l10n/resume
+        key: l10n-drafts-v1-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: l10n-drafts-v1-${{ runner.os }}-${{ github.job }}-
     - name: Restore durable file checkpoints
       shell: bash
       env:
@@ -96,6 +103,13 @@ runs:
       with:
         path: .l10n/cache
         key: ${{ steps.memory.outputs.cache-primary-key }}
+    # Drafts are not accepted memory; a successor must revalidate the whole file.
+    - name: Save unfinished translation drafts
+      if: ${{ always() && steps.drafts.outputs.cache-primary-key != '' && hashFiles('.l10n/resume/*.json') != '' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: .l10n/resume
+        key: ${{ steps.drafts.outputs.cache-primary-key }}
     # Always run: create-pull-request also closes an obsolete PR when the tree matches main.
     - name: Create or update translation pull request
       id: pr

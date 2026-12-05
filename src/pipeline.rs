@@ -23,6 +23,7 @@ pub struct Summary {
     pub skipped: usize,
     pub translated_units: usize,
     pub cached_units: usize,
+    pub resumed_units: usize,
 }
 
 fn validate_command(root: &Path, item: &Item, candidate: &str) -> Result<()> {
@@ -171,6 +172,31 @@ pub fn translate(
             .map(|key| cache.get(key))
             .collect::<Result<Vec<_>>>()?;
         summary.cached_units += translated.iter().filter(|t| t.is_some()).count();
+        // Drafts belong to this exact file/input, not shared translation memory.
+        // Recheck each piece; whole-file and repository validation still gate publication.
+        let resume = format!(
+            ".l10n/resume/{}.json",
+            cache::hash(&("l10n-resume", &tree, &keys))?
+        );
+        let resume_path = safe_path(root, &resume)?;
+        if resume_path.is_file() {
+            let draft: Vec<Option<String>> = serde_json::from_slice(&fs::read(&resume_path)?)
+                .context("invalid translation draft")?;
+            ensure!(
+                draft.len() == translated.len(),
+                "translation draft length mismatch"
+            );
+            for (index, candidate) in draft.into_iter().enumerate() {
+                if translated[index].is_none() {
+                    if let Some(text) =
+                        candidate.filter(|text| doc.validate_unit(index, text).is_ok())
+                    {
+                        translated[index] = Some(text);
+                        summary.resumed_units += 1;
+                    }
+                }
+            }
+        }
         let mut feedback = None;
         let mut accepted = None;
         for attempt in 0..=item.retries {
@@ -206,6 +232,16 @@ pub fn translate(
                                     }
                                 }
                             }
+                            if translated.iter().any(Option::is_some) {
+                                cache::write(root, &resume, &serde_json::to_vec(&translated)?)?;
+                                eprintln!(
+                                    "Translation draft for {}: {}/{} units staged ({} resumed)",
+                                    item.output,
+                                    translated.iter().filter(|text| text.is_some()).count(),
+                                    translated.len(),
+                                    summary.resumed_units
+                                );
+                            }
                         }
                         Err(error) => {
                             invalid.get_or_insert(error);
@@ -222,7 +258,7 @@ pub fn translate(
                     .map(|t| t.clone().context("missing translation unit"))
                     .collect::<Result<Vec<_>>>()?;
                 // Revalidate cached pieces too; assembly and repository validation
-                // still run before any unit, output, lock or checkpoint is persisted.
+                // still gate translation memory, outputs, locks and checkpoints.
                 for (index, value) in values.iter().enumerate() {
                     if let Err(error) = doc.validate_unit(index, value) {
                         translated[index] = None;
@@ -236,6 +272,9 @@ pub fn translate(
                 });
                 // A whole-file rejection cannot identify which pieces need repair.
                 if rendered.is_err() {
+                    if resume_path.is_file() {
+                        fs::remove_file(&resume_path)?;
+                    }
                     translated.fill(None);
                 }
                 rendered
@@ -264,6 +303,9 @@ pub fn translate(
         let _guard = persistence.lock().unwrap();
         for (key, text) in keys.iter().zip(&translated) {
             cache.put(key, text.as_deref().unwrap())?;
+        }
+        if resume_path.is_file() {
+            fs::remove_file(&resume_path)?;
         }
         let entry = Lock::new(item, tree, &output, &source, root)?;
         if let Some(program) = checkpoint {
@@ -340,6 +382,7 @@ pub fn translate(
         summary.skipped += file.skipped;
         summary.translated_units += file.translated_units;
         summary.cached_units += file.cached_units;
+        summary.resumed_units += file.resumed_units;
         pending.extend(writes);
     }
     // Retire outputs only when the source was deleted, not for a locale-filtered run or a changed mapping.

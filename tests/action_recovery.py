@@ -371,6 +371,46 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn("manual changes and stale inputs", rejected.stderr)
         self.assertEqual((checkout / "de.txt").read_text(), "Human edit\n")
 
+    def test_cancelled_file_resumes_drafts_on_a_fresh_runner(self):
+        source = [f"Hello {index}" for index in range(40)] + ["Wait for cancellation"]
+        self.write("source.json", json.dumps(source))
+        self.write("L10N.md", "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\n---\n")
+        self.git("add", ".")
+        self.commit("add unfinished file fixture")
+        self.git("push", "--quiet", "origin", "main")
+        checkout = self.fresh_checkout()
+        env = dict(self.env, L10N_API_KEY="fixture-not-a-secret")
+        process = subprocess.Popen(["l10n", "translate"], cwd=checkout, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertTrue(self.blocked.wait(15), "second batch never started")
+            process.terminate()
+            process.communicate(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+            self.release.set()
+        self.assertFalse((checkout / "de.json").exists())
+        self.assertFalse((checkout / ".10n/source.json/de.lock").exists())
+        self.assertFalse((checkout / ".l10n/cache").exists())
+        # Emulate Actions saving only unfinished drafts across runner replacement.
+        saved = self.root / "saved-drafts"
+        shutil.copytree(checkout / ".l10n/resume", saved)
+        shutil.rmtree(checkout)
+        checkout = self.fresh_checkout()
+        shutil.copytree(saved, checkout / ".l10n/resume")
+        before = len(self.calls)
+        summary = json.loads(self.translate(checkout, credentials=True).stdout)
+        self.assertEqual(summary["resumed_units"], 40)
+        self.assertEqual(summary["translated_units"], 1)
+        self.assertEqual(self.calls[before:], [["Wait for cancellation"]])
+        self.assertEqual(json.loads((checkout / "de.json").read_text()),
+                         [text.replace("Hello", "Hallo") for text in source])
+        before = len(self.calls)
+        self.assertEqual(json.loads(self.translate(checkout).stdout)["skipped"], 1)
+        self.assertEqual(len(self.calls), before)
+
     def test_checkpoint_publication_failure_stops_before_next_file(self):
         self.write("z/source.txt", "Hello again\n")
         self.write("L10N.md", "---\nsources: {'source.txt': 'de.txt', 'z/source.txt': 'z/de.txt'}\ntargets: [de]\n---\n")

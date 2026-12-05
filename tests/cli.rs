@@ -297,6 +297,108 @@ fn translates_preserving_structure_and_only_requests_changed_units() {
 }
 
 #[test]
+fn interrupted_files_resume_valid_units_without_publishing_translation_memory() {
+    let root = TempDir::new().unwrap();
+    let config = "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 0\n---\n";
+    write(root.path(), "L10N.md", config);
+    let source = serde_json::to_string(
+        &(0..41)
+            .map(|index| (format!("key{index:02}"), format!("Hello {index} {{name}}")))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )
+    .unwrap();
+    write(root.path(), "source.json", &source);
+    write(root.path(), "de.json", "previous output\n");
+    let failing = Arc::new(AtomicBool::new(true));
+    let failure = failing.clone();
+    let provider = Provider::with_response(move |units, index| {
+        if failure.load(Ordering::Relaxed) && index > 0 {
+            return json!({"choices": [{"finish_reason": null, "message": {"content": null}}]});
+        }
+        let translated = german(units, index)
+            .into_iter()
+            .map(|text| {
+                if failure.load(Ordering::Relaxed) && text == "Hallo 17 {name}" {
+                    "Hallo 17".into()
+                } else {
+                    text
+                }
+            })
+            .collect::<Vec<_>>();
+        json!({"choices": [{"finish_reason": "stop", "message": {"content": serde_json::to_string(&translated).unwrap()}}]})
+    });
+    assert!(!run(root.path(), Some(&provider), &["translate"])
+        .status
+        .success());
+    assert_eq!(provider.count(), 2);
+    assert_eq!(
+        fs::read_to_string(root.path().join("de.json")).unwrap(),
+        "previous output\n"
+    );
+    assert!(!root.path().join(".10n/source.json/de.lock").exists());
+    assert!(!root.path().join(".l10n/cache").exists());
+
+    // Like a new Actions checkout: copy only source/config and saved drafts.
+    let resumed = TempDir::new().unwrap();
+    write(resumed.path(), "L10N.md", config);
+    write(resumed.path(), "source.json", &source);
+    for entry in fs::read_dir(root.path().join(".l10n/resume")).unwrap() {
+        let entry = entry.unwrap();
+        let relative = format!(".l10n/resume/{}", entry.file_name().to_str().unwrap());
+        let mut draft: Vec<Option<String>> =
+            serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+        assert_eq!(draft.iter().filter(|text| text.is_some()).count(), 39);
+        // Restored state is untrusted too: drop a protected placeholder.
+        draft[0] = Some("Hallo 0".into());
+        write(
+            resumed.path(),
+            &relative,
+            &serde_json::to_string(&draft).unwrap(),
+        );
+    }
+    failing.store(false, Ordering::Relaxed);
+    let summary = success(run(resumed.path(), Some(&provider), &["translate"]));
+    assert_eq!(summary["translated_units"], 3);
+    assert_eq!(summary["resumed_units"], 38);
+    assert_eq!(provider.count(), 3);
+    let output: Value =
+        serde_json::from_str(&fs::read_to_string(resumed.path().join("de.json")).unwrap()).unwrap();
+    for index in 0..41 {
+        assert_eq!(
+            output[format!("key{index:02}")],
+            format!("Hallo {index} {{name}}")
+        );
+    }
+    assert_eq!(
+        fs::read_dir(resumed.path().join(".l10n/resume"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let calls = provider.count();
+    let replay = success(
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .args(["-C", resumed.path().to_str().unwrap(), "translate"])
+            .env("L10N_API_URL", &provider.url)
+            .env_remove("L10N_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(replay["skipped"], 1);
+    assert_eq!(provider.count(), calls);
+
+    // A changed model must not reuse the unfinished file's draft.
+    write(
+        root.path(),
+        "L10N.md",
+        &config.replace("targets:", "model: other-model\ntargets:"),
+    );
+    let changed = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(changed["translated_units"], 41);
+}
+
+#[test]
 fn structured_output_constrains_missing_batches_without_invalidating_memory() {
     let root = TempDir::new().unwrap();
     write(
@@ -617,6 +719,12 @@ fn custom_validator_sees_real_path_and_restores_existing_file_on_failure() {
         "original"
     );
     assert!(!root.path().join(".10n/source.custom/de.lock").exists());
+    assert_eq!(
+        fs::read_dir(root.path().join(".l10n/resume"))
+            .unwrap()
+            .count(),
+        0
+    );
 
     write(root.path(),"L10N.md","---\nsources: {'source.custom': 'de.custom'}\ntargets: [de]\nvalidation: [sh, -c, 'grep -qx \"Guten Tag\" \"$L10N_OUTPUT\"']\nretries: 1\n---\n");
     let retry_root = root.path().to_path_buf();
