@@ -739,6 +739,22 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     let tokens = |text: &str| {
         let mut counts = BTreeMap::new();
         for token in re.find_iter(text) {
+            // A numeric percentage followed by a word ("50% of", "50 % del")
+            // is prose, not a space-flag conversion at the start of that word.
+            if token.as_str().starts_with("% ")
+                && token.as_str()[1..].trim_start_matches(' ').len() == 1
+                && text[..token.start()]
+                    .trim_end_matches([' ', '\t'])
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit())
+                && text[token.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphabetic)
+            {
+                continue;
+            }
             *counts.entry(token.as_str().to_owned()).or_insert(0usize) += 1;
         }
         counts

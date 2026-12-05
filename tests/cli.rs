@@ -1118,6 +1118,43 @@ fn markdown_keeps_entity_syntax_and_boundary_spaces_outside_translations() {
 }
 
 #[test]
+fn prose_percentages_translate_without_losing_real_printf_placeholders() {
+    for (locale, budget, cap) in [
+        ("ja", "ディスクの50%", "ディスクの80%"),
+        ("es", "El 50% del disco.", "El 80 % del disco."),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(root.path(), "L10N.md", &format!("---\nsources: {{'source.md': 'output.md'}}\ntargets: [{locale}]\nretries: 0\n---\n"));
+        write(root.path(), "source.md", "Budget: 50% of the disk.\n\nCap: 80 % of the disk.\n\nFormats: % d %s %1$@ %.2f 50%d % 4dunits.\n");
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| match unit.as_str() {
+                    "Budget: 50% of the disk." => budget.into(),
+                    "Cap: 80 % of the disk." => cap.into(),
+                    other => other.to_owned(),
+                })
+                .collect()
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        let expected = format!("{budget}\n\n{cap}\n\nFormats: % d %s %1$@ %.2f 50%d % 4dunits.\n");
+        assert_eq!(
+            fs::read_to_string(root.path().join("output.md")).unwrap(),
+            expected
+        );
+        let invalid =
+            Provider::new(|units, _| units.iter().map(|unit| unit.replace("% d", "%d")).collect());
+        let failed = run(root.path(), Some(&invalid), &["translate"]);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("protected tokens"));
+        assert_eq!(
+            fs::read_to_string(root.path().join("output.md")).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn markdown_preserves_emphasis_boundary_punctuation_without_splitting_tokens() {
     for (source, expected, hello) in [
         ("**Hello**: Read.\n", "**안녕.**: 읽으세요.\n", "안녕."),
