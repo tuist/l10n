@@ -24,6 +24,7 @@ pub struct Document {
     pub units: Vec<String>,
     format: String,
     original: String,
+    legacy_ranges: Option<Vec<Range<usize>>>,
 }
 
 impl Document {
@@ -39,6 +40,7 @@ impl Document {
             .to_string_lossy()
             .to_lowercase();
         let mut units = Vec::new();
+        let mut legacy_ranges = None;
         let content = match format.as_str() {
             "json" => {
                 let value = serde_json::from_str(source).context("invalid source JSON")?;
@@ -73,6 +75,7 @@ impl Document {
                 let mut text_ranges = Vec::new();
                 let mut literal_ranges = Vec::new();
                 let mut emphasis = Vec::new();
+                let mut inline_code = Vec::new();
                 let mut code = false;
                 let mut autolink = false;
                 for (event, range) in Parser::new_ext(
@@ -97,6 +100,9 @@ impl Document {
                         Event::End(TagEnd::Link) => autolink = false,
                         Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
                             emphasis.push(range.start + offset..range.end + offset);
+                        }
+                        Event::Code(_) if !code => {
+                            inline_code.push(range.start + offset..range.end + offset);
                         }
                         Event::Text(text) if !code && !autolink => {
                             if !text.chars().any(char::is_alphanumeric) {
@@ -164,6 +170,40 @@ impl Document {
                         *range = candidate;
                     }
                 }
+                // Inline code belongs to the phrase around it. Splitting at every
+                // code span strands articles and conjunctions with no standalone
+                // translation in some languages. Preserve code through validation.
+                let mut spans = ranges
+                    .iter()
+                    .cloned()
+                    .map(|range| (range, false))
+                    .collect::<Vec<_>>();
+                spans.extend(inline_code.into_iter().map(|range| (range, true)));
+                spans.sort_by_key(|(range, _)| range.start);
+                let mut grouped: Vec<(Range<usize>, bool, bool)> = Vec::new();
+                for (range, is_code) in spans {
+                    if let Some((previous, has_code, has_prose)) = grouped.last_mut() {
+                        if (*has_code || is_code)
+                            && source[previous.end..range.start]
+                                .chars()
+                                .all(|c| c == ' ' || c == '\t')
+                        {
+                            previous.end = range.end;
+                            *has_code |= is_code;
+                            *has_prose |= !is_code;
+                            continue;
+                        }
+                    }
+                    grouped.push((range, is_code, !is_code));
+                }
+                let grouped = grouped
+                    .into_iter()
+                    .filter_map(|(range, _, prose)| prose.then_some(range))
+                    .collect::<Vec<_>>();
+                if grouped != ranges {
+                    legacy_ranges = Some(ranges);
+                    ranges = grouped;
+                }
                 units.extend(ranges.iter().map(|r| source[r.clone()].to_owned()));
                 Content::Ranges {
                     source: source.into(),
@@ -226,7 +266,55 @@ impl Document {
             units,
             format,
             original: source.into(),
+            legacy_ranges,
         })
+    }
+
+    pub fn legacy_units(&self) -> Option<Vec<String>> {
+        self.legacy_ranges.as_ref().map(|ranges| {
+            ranges
+                .iter()
+                .map(|range| self.original[range.clone()].to_owned())
+                .collect()
+        })
+    }
+
+    pub fn reuse_legacy(&self, values: &[Option<String>]) -> Result<Vec<Option<String>>> {
+        let fragments = self.legacy_ranges.as_ref().context("no legacy fragments")?;
+        ensure!(
+            values.len() == fragments.len(),
+            "legacy fragment count mismatch"
+        );
+        let Content::Ranges { ranges, .. } = &self.content else {
+            bail!("legacy fragments require source ranges")
+        };
+        let mut restored = Vec::new();
+        for (index, range) in ranges.iter().enumerate() {
+            let mut candidate = self.original[range.clone()].to_owned();
+            let mut complete = true;
+            for (fragment, value) in
+                fragments.iter().zip(values).rev().filter(|(fragment, _)| {
+                    fragment.start >= range.start && fragment.end <= range.end
+                })
+            {
+                match value.as_ref().filter(|value| {
+                    validate_tokens(&self.original[fragment.clone()], value).is_ok()
+                }) {
+                    Some(value) => candidate.replace_range(
+                        fragment.start - range.start..fragment.end - range.start,
+                        value,
+                    ),
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            restored.push(
+                (complete && self.validate_unit(index, &candidate).is_ok()).then_some(candidate),
+            );
+        }
+        Ok(restored)
     }
 
     pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {

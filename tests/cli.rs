@@ -1193,6 +1193,170 @@ fn markdown_retries_preserve_valid_neighboring_translations() {
 }
 
 #[test]
+fn markdown_translates_phrases_across_inline_code_without_allowing_empty_or_changed_code() {
+    let phrase = "The `TUIST_COVERAGE_PREFIX_MAPPING` environment variable (`1` or `0`) takes precedence over `prefixMapping`. This option applies on Xcode 27 and later.";
+    let translated = "環境變數 `TUIST_COVERAGE_PREFIX_MAPPING`（`1` 或 `0`）優先於 `prefixMapping`。此選項適用於 Xcode 27 及更新版本。";
+    for invalid in [
+        String::new(),
+        translated.replace("prefixMapping", "changedCode"),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'output.md'}\ntargets: [zh_Hant]\nretries: 1\n---\n",
+        );
+        write(root.path(), "source.md", &format!("{phrase}\n\nThe `FLAG`\n\n`MODE` behavior.\n\n`UNTOUCHED`\n\n```sh\necho never\n```\n"));
+        let provider = Provider::new(move |units, index| {
+            units
+                .iter()
+                .map(|unit| match unit.as_str() {
+                    text if text == phrase => {
+                        if index == 0 {
+                            invalid.clone()
+                        } else {
+                            translated.into()
+                        }
+                    }
+                    "The `FLAG`" => "`FLAG` 旗標".into(),
+                    "`MODE` behavior." => "`MODE` 行為。".into(),
+                    // This reproduces the observed provider behavior on isolated articles.
+                    "The" => String::new(),
+                    other => other.to_owned(),
+                })
+                .collect()
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(fs::read_to_string(root.path().join("output.md")).unwrap(), format!("{translated}\n\n`FLAG` 旗標\n\n`MODE` 行為。\n\n`UNTOUCHED`\n\n```sh\necho never\n```\n"));
+        assert_eq!(provider.count(), 2);
+        let before = provider.count();
+        assert_eq!(
+            success(run(root.path(), Some(&provider), &["translate"]))["skipped"],
+            1
+        );
+        assert_eq!(provider.count(), before);
+    }
+}
+
+#[test]
+fn markdown_reuses_valid_fragment_memory_and_drafts_when_inline_code_joins_a_phrase() {
+    let root = TempDir::new().unwrap();
+    let config = "---\nsources: {'source.md': 'output.md'}\ntargets: [zh_Hant]\nretries: 0\n---\n";
+    write(root.path(), "L10N.md", config);
+    // Create accepted fragment memory through the CLI, not implementation-derived keys.
+    write(
+        root.path(),
+        "source.md",
+        "The\n\nsetting controls\n\nbehavior.\n\nKeep this.\n",
+    );
+    let phrase = "The `FLAG` setting controls `MODE` behavior.";
+    let provider = Provider::new(move |units, _| {
+        units
+            .iter()
+            .map(|unit| match unit.as_str() {
+                "The" => "該".into(),
+                "setting controls" => "設定控制".into(),
+                "behavior." => "行為。".into(),
+                "Keep this." => "保留此項。".into(),
+                text if text == phrase => "該 `FLAG` 設定控制 `MODE` 行為。".into(),
+                other => other.to_owned(),
+            })
+            .collect()
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    let mut tree = Value::Null;
+    for (draft, tampered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fresh = TempDir::new().unwrap();
+        write(fresh.path(), "L10N.md", config);
+        write(
+            fresh.path(),
+            "source.md",
+            &format!("{phrase}\n\nKeep this.\n"),
+        );
+        let mut fragments = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(root.path().join(".l10n/cache")).unwrap() {
+            let entry = entry.unwrap();
+            let bytes = fs::read_to_string(entry.path()).unwrap();
+            fragments.insert(
+                bytes.clone(),
+                entry
+                    .path()
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+            if !draft {
+                write(
+                    fresh.path(),
+                    &format!(".l10n/cache/{}", entry.file_name().to_str().unwrap()),
+                    if tampered && bytes == "\"該\"" {
+                        "\"\""
+                    } else {
+                        &bytes
+                    },
+                );
+            }
+        }
+        if draft {
+            // Recreate the published 0.1.20 snapshot format from its original
+            // fragment order and CLI-produced keys, not the new phrase keys.
+            let values = ["該", "設定控制", "行為。", "保留此項。"];
+            let keys = values
+                .iter()
+                .map(|value| fragments[&serde_json::to_string(value).unwrap()].clone())
+                .collect::<Vec<_>>();
+            let key =
+                blake3::hash(&serde_json::to_vec(&json!(["l10n-resume", tree, keys])).unwrap())
+                    .to_hex();
+            let mut values = values.map(str::to_owned);
+            if tampered {
+                values[0].clear();
+            }
+            write(
+                fresh.path(),
+                &format!(".l10n/resume/{key}.json"),
+                &serde_json::to_string(&values).unwrap(),
+            );
+        }
+        let before = provider.count();
+        let output = if tampered {
+            run(fresh.path(), Some(&provider), &["translate"])
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_l10n"))
+                .args(["-C", fresh.path().to_str().unwrap(), "translate"])
+                .env("L10N_API_URL", &provider.url)
+                .env_remove("L10N_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .output()
+                .unwrap()
+        };
+        let summary = success(output);
+        assert_eq!(summary["translated_units"], usize::from(tampered));
+        assert_eq!(provider.count() - before, usize::from(tampered));
+        assert_eq!(
+            fs::read_to_string(fresh.path().join("output.md")).unwrap(),
+            "該 `FLAG` 設定控制 `MODE` 行為。\n\n保留此項。\n"
+        );
+        let lock: Value = serde_json::from_slice(
+            &fs::read(fresh.path().join(".10n/source.md/zh_Hant.lock")).unwrap(),
+        )
+        .unwrap();
+        tree = lock["hash_tree"].clone();
+        if draft {
+            assert_eq!(summary["resumed_units"], if tampered { 1 } else { 2 });
+            assert_eq!(
+                fs::read_dir(fresh.path().join(".l10n/resume"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
 fn markdown_keeps_entity_syntax_and_boundary_spaces_outside_translations() {
     let root = TempDir::new().unwrap();
     write(

@@ -153,25 +153,63 @@ pub fn translate(
                 }
             }
         }
-        let keys = doc
-            .units
-            .iter()
-            .map(|unit| {
-                cache::hash(&(
-                    "l10n-unit",
-                    ENGINE_VERSION,
-                    &provider.endpoint,
-                    &item.model,
-                    Provider::prompt(item),
-                    unit,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let unit_key = |unit: &String| {
+            cache::hash(&(
+                "l10n-unit",
+                ENGINE_VERSION,
+                &provider.endpoint,
+                &item.model,
+                Provider::prompt(item),
+                unit,
+            ))
+        };
+        let keys = doc.units.iter().map(unit_key).collect::<Result<Vec<_>>>()?;
         let mut translated = keys
             .iter()
             .map(|key| cache.get(key))
             .collect::<Result<Vec<_>>>()?;
+        let mut legacy_resume = None;
+        if let Some(units) = doc.legacy_units() {
+            let old_keys = units.iter().map(unit_key).collect::<Result<Vec<_>>>()?;
+            let mut old_values = old_keys
+                .iter()
+                .map(|key| cache.get(key))
+                .collect::<Result<Vec<_>>>()?;
+            for (value, restored) in translated.iter_mut().zip(doc.reuse_legacy(&old_values)?) {
+                if value.is_none() {
+                    *value = restored;
+                }
+            }
+            let path = safe_path(
+                root,
+                &format!(
+                    ".l10n/resume/{}.json",
+                    cache::hash(&("l10n-resume", &tree, &old_keys))?
+                ),
+            )?;
+            if path.is_file() {
+                let draft: Vec<Option<String>> = serde_json::from_slice(&fs::read(&path)?)
+                    .context("invalid legacy translation draft")?;
+                ensure!(
+                    draft.len() == old_values.len(),
+                    "legacy translation draft length mismatch"
+                );
+                for (value, restored) in old_values.iter_mut().zip(draft) {
+                    if value.is_none() {
+                        *value = restored;
+                    }
+                }
+                for (value, restored) in translated.iter_mut().zip(doc.reuse_legacy(&old_values)?) {
+                    if value.is_none() && restored.is_some() {
+                        *value = restored;
+                        summary.resumed_units += 1;
+                    }
+                }
+            }
+            legacy_resume = Some(path);
+        }
         summary.cached_units += translated.iter().filter(|t| t.is_some()).count();
+        summary.cached_units -= summary.resumed_units;
         // Drafts belong to this exact file/input, not shared translation memory.
         // Recheck each piece; whole-file and repository validation still gate publication.
         let resume = format!(
@@ -275,6 +313,9 @@ pub fn translate(
                     if resume_path.is_file() {
                         fs::remove_file(&resume_path)?;
                     }
+                    if let Some(path) = legacy_resume.as_ref().filter(|path| path.is_file()) {
+                        fs::remove_file(path)?;
+                    }
                     translated.fill(None);
                 }
                 rendered
@@ -306,6 +347,9 @@ pub fn translate(
         }
         if resume_path.is_file() {
             fs::remove_file(&resume_path)?;
+        }
+        if let Some(path) = legacy_resume.as_ref().filter(|path| path.is_file()) {
+            fs::remove_file(path)?;
         }
         let entry = Lock::new(item, tree, &output, &source, root)?;
         if let Some(program) = checkpoint {
