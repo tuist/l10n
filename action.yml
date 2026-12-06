@@ -59,13 +59,13 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
-      run: python3 "$GITHUB_ACTION_PATH/action/checkpoint.py" restore
+      run: l10n checkpoint restore --branch "$L10N_BRANCH"
     - name: Recover pending translation pull request
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
-      run: python3 "$GITHUB_ACTION_PATH/action/recover.py"
+      run: l10n recover --branch "$L10N_BRANCH"
     - name: Translate changed content
       id: translate
       shell: bash
@@ -79,12 +79,11 @@ runs:
       run: |
         args=()
         if [[ "$L10N_USE_CACHE" == true ]]; then args+=(--cache); fi
-        # Keep the default compatible with consumers pinning an older CLI.
         if [[ "$L10N_JOBS" != 1 ]]; then args+=(--jobs "$L10N_JOBS"); fi
         if jq -e '.retired_all' .l10n/pending.json >/dev/null; then
           printf '{"changed":[]}\n' > .l10n/report.json
         else
-          l10n translate "${args[@]}" --checkpoint "$GITHUB_ACTION_PATH/action/checkpoint.py"
+          l10n translate "${args[@]}" --checkpoint-branch "$L10N_BRANCH"
         fi
         # Use a random delimiter because these paths come from repository config.
         delimiter="L10N_PATHS_$(openssl rand -hex 16)"

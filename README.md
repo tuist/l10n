@@ -74,4 +74,6 @@ Enable **Allow GitHub Actions to create and approve pull requests** in your repo
 
 The action checkpoints each validated translation, lock, and translation memory on `l10n/translations-checkpoints` (or `<branch>-checkpoints` for a custom branch). New commits can cancel older runs without losing completed files. The next run restores and revalidates that memory; only unfinished or changed work needs inference. Do not edit or delete the checkpoint branch manually.
 
+Recovery runs in the Rust CLI: `l10n recover`, `l10n checkpoint restore`, and `l10n translate --checkpoint-branch l10n/translations`. The action handles installation, GitHub caches, and the PR. Keep the action and CLI version on the same release.
+
 GitHub Actions cache also speeds up restores. Both persistence mechanisms work with `cache: 'false'`, which disables only the optional Struo remote cache. Changing the provider, model, language, or guidance gives translation pieces new cache keys.

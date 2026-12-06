@@ -1,9 +1,12 @@
 mod cache;
+mod checkpoint;
 mod config;
 mod document;
+mod git;
 mod locks;
 mod pipeline;
 mod provider;
+mod recovery;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -28,7 +31,20 @@ enum Command {
         #[arg(long)]
         locale: Option<String>,
     },
-    /// Translate changed content (does not commit, push, or open a PR)
+    /// Restore generated changes from an open translation pull request
+    Recover {
+        /// Automation branch (defaults to L10N_BRANCH or l10n/translations)
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Restore or publish durable translation checkpoints on a Git branch
+    Checkpoint {
+        #[arg(long, global = true)]
+        branch: Option<String>,
+        #[command(subcommand)]
+        action: CheckpointAction,
+    },
+    /// Translate changed content (publishes checkpoints only when explicitly configured)
     Translate {
         #[arg(long)]
         locale: Option<String>,
@@ -39,9 +55,26 @@ enum Command {
         #[arg(long, default_value = "1")]
         jobs: std::num::NonZeroUsize,
         /// Run this program with each validated file checkpoint as JSON on stdin
-        #[arg(long)]
+        #[arg(long, conflicts_with = "checkpoint_branch")]
         checkpoint: Option<PathBuf>,
+        /// Persist validated files to this automation branch's checkpoint branch
+        #[arg(long)]
+        checkpoint_branch: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum CheckpointAction {
+    /// Restore validated translation memory from the checkpoint branch
+    Restore,
+    /// Publish a validated file checkpoint supplied as JSON on stdin
+    Publish,
+}
+
+fn automation_branch(branch: Option<String>) -> String {
+    branch
+        .or_else(|| std::env::var("L10N_BRANCH").ok())
+        .unwrap_or_else(|| "l10n/translations".into())
 }
 
 fn run() -> Result<()> {
@@ -66,12 +99,28 @@ fn run() -> Result<()> {
             let plan = config::plan(&root, locale.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
+        Command::Recover { branch } => recovery::recover(&root, &automation_branch(branch))?,
+        Command::Checkpoint { branch, action } => {
+            let base = automation_branch(branch);
+            match action {
+                CheckpointAction::Restore => checkpoint::restore(&root, &base)?,
+                CheckpointAction::Publish => {
+                    let branch = checkpoint::branch(&root, &base)?;
+                    let record = serde_json::from_reader(std::io::stdin().lock())?;
+                    checkpoint::publish(&root, &branch, &record)?;
+                }
+            }
+        }
         Command::Translate {
             locale,
             cache,
             jobs,
             checkpoint,
+            checkpoint_branch,
         } => {
+            let checkpoint_branch = checkpoint_branch
+                .map(|branch| checkpoint::branch(&root, &branch))
+                .transpose()?;
             let plan = config::plan(&root, locale.as_deref())?;
             if plan.is_empty() && locks::all(&root)?.is_empty() {
                 bail!("no translation sources matched; check L10N.md and --locale");
@@ -82,6 +131,7 @@ fn run() -> Result<()> {
                 cache,
                 locale.as_deref(),
                 checkpoint.as_deref(),
+                checkpoint_branch.as_deref(),
                 jobs.get(),
             )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);

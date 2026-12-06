@@ -69,6 +69,7 @@ pub fn translate(
     remote_cache: bool,
     locale_filter: Option<&str>,
     checkpoint: Option<&Path>,
+    checkpoint_branch: Option<&str>,
     jobs: usize,
 ) -> Result<Summary> {
     let existing_locks = locks::all(root)?;
@@ -352,6 +353,15 @@ pub fn translate(
             fs::remove_file(path)?;
         }
         let entry = Lock::new(item, tree, &output, &source, root)?;
+        if let Some(branch) = checkpoint_branch {
+            let units = keys
+                .iter()
+                .zip(&translated)
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let record = serde_json::json!({"lock": entry, "output": output, "units": units});
+            crate::checkpoint::publish(root, branch, &record)
+                .with_context(|| format!("file checkpoint failed for {}", item.output))?;
+        }
         if let Some(program) = checkpoint {
             use std::io::Write;
             let units = keys
