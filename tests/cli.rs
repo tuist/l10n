@@ -1239,6 +1239,98 @@ fn markdown_translates_phrases_across_inline_code_without_allowing_empty_or_chan
 }
 
 #[test]
+fn markdown_allows_inline_code_reordering_only_within_prose_boundaries() {
+    let source = "To cache dependencies when using the default Xcode package integration, the best way is to specify a custom `clonedSourcePackagesDirPath` when resolving dependencies via `xcodebuild`. This can be done by adding the following to your `Tuist.swift` file:";
+    let japanese = "Xcode の標準パッケージ統合で依存関係をキャッシュするには、`xcodebuild` で依存関係を解決する際にカスタムの `clonedSourcePackagesDirPath` を指定するのが最適です。`Tuist.swift` ファイルに以下を追加してください:";
+    let korean = "기본 Xcode 패키지 통합에서 의존성을 캐시하려면 `xcodebuild`로 의존성을 해결할 때 사용자 지정 `clonedSourcePackagesDirPath`를 지정하는 것이 좋습니다. `Tuist.swift` 파일에 다음을 추가하면 됩니다:";
+    for (original, translated, accepted) in [
+        (source, japanese.to_owned(), true),
+        (source, korean.to_owned(), true),
+        (
+            source,
+            japanese.replace("clonedSourcePackagesDirPath", "CHANGED"),
+            false,
+        ),
+        (
+            source,
+            japanese.replace("`xcodebuild`", "`xcodebuild` `xcodebuild`"),
+            false,
+        ),
+        (source, japanese.replace("`xcodebuild`", ""), false),
+        (
+            source,
+            japanese.replace("`xcodebuild`", "**`xcodebuild`**"),
+            false,
+        ),
+        (source, japanese.replace("際に", "際に\n"), false),
+        // Even with the same code multiset, moving code across emphasis is unsafe.
+        (
+            "Use `FIRST` and **`SECOND` option**.",
+            "使用 `SECOND` と **`FIRST` オプション**。".into(),
+            false,
+        ),
+        (
+            "Use `FIRST` here.\n\nUse `SECOND` there.",
+            "使用 `SECOND`。\n\n使用 `FIRST`。".into(),
+            false,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'output.md'}\ntargets: [ja]\nretries: 0\n---\n",
+        );
+        write(
+            root.path(),
+            "source.md",
+            &format!("{original}\n\n```swift\nlet unchanged = true\n```\n"),
+        );
+        let original_units = original.to_owned();
+        let translated_units = translated.clone();
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    if unit == &original_units {
+                        translated_units.clone()
+                    } else if unit.contains("`FIRST`") {
+                        unit.replace("`FIRST`", "`SECOND`")
+                    } else {
+                        unit.replace("`SECOND`", "`FIRST`")
+                    }
+                })
+                .collect()
+        });
+        let output = run(root.path(), Some(&provider), &["translate"]);
+        if accepted {
+            success(output);
+            assert_eq!(
+                fs::read_to_string(root.path().join("output.md")).unwrap(),
+                format!("{translated}\n\n```swift\nlet unchanged = true\n```\n")
+            );
+            assert_eq!(
+                success(
+                    Command::new(env!("CARGO_BIN_EXE_l10n"))
+                        .args(["-C", root.path().to_str().unwrap(), "translate"])
+                        .env("L10N_API_URL", &provider.url)
+                        .env_remove("L10N_API_KEY")
+                        .env_remove("OPENAI_API_KEY")
+                        .env_remove("GITHUB_OUTPUT")
+                        .output()
+                        .unwrap()
+                )["skipped"],
+                1
+            );
+            assert_eq!(provider.count(), 1);
+        } else {
+            assert!(!output.status.success(), "accepted {translated}");
+            assert!(!root.path().join("output.md").exists());
+        }
+    }
+}
+
+#[test]
 fn markdown_reuses_valid_fragment_memory_and_drafts_when_inline_code_joins_a_phrase() {
     let root = TempDir::new().unwrap();
     let config = "---\nsources: {'source.md': 'output.md'}\ntargets: [zh_Hant]\nretries: 0\n---\n";

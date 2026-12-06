@@ -455,18 +455,31 @@ impl Document {
                 let (translated_header, translated_body, translated_nimble) =
                     markdown_parts(output)?;
                 let structure = |text: &str| {
-                    Parser::new_ext(
+                    let mut events = Vec::new();
+                    let mut codes = Vec::new();
+                    for event in Parser::new_ext(
                         text,
                         Options::ENABLE_TABLES
                             | Options::ENABLE_STRIKETHROUGH
                             | Options::ENABLE_FOOTNOTES
                             | Options::ENABLE_HEADING_ATTRIBUTES,
-                    )
-                    .filter_map(|event| match event {
-                        Event::Text(_) => None,
-                        other => Some(format!("{other:?}")),
-                    })
-                    .collect::<Vec<_>>()
+                    ) {
+                        match event {
+                            Event::Text(_) => {}
+                            Event::Code(value) => codes.push(format!("Code({value:?})")),
+                            other => {
+                                // Grammar can reorder code within prose, but never across
+                                // emphasis, links, line breaks, or block boundaries.
+                                // Sorting retains code contents and duplicate counts.
+                                codes.sort();
+                                events.append(&mut codes);
+                                events.push(format!("{other:?}"));
+                            }
+                        }
+                    }
+                    codes.sort();
+                    events.append(&mut codes);
+                    events
                 };
                 ensure!(
                     structure(body) == structure(translated_body),
