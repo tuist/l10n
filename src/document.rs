@@ -75,7 +75,7 @@ impl Document {
                 let mut text_ranges = Vec::new();
                 let mut literal_ranges = Vec::new();
                 let mut emphasis = Vec::new();
-                let mut inline_code = Vec::new();
+                let mut inline_syntax = Vec::new();
                 let mut code = false;
                 let mut autolink = false;
                 for (event, range) in Parser::new_ext(
@@ -102,7 +102,7 @@ impl Document {
                             emphasis.push(range.start + offset..range.end + offset);
                         }
                         Event::Code(_) if !code => {
-                            inline_code.push(range.start + offset..range.end + offset);
+                            inline_syntax.push(range.start + offset..range.end + offset);
                         }
                         Event::Text(text) if !code && !autolink => {
                             if !text.chars().any(char::is_alphanumeric) {
@@ -114,8 +114,13 @@ impl Document {
                     }
                 }
                 // Phoenix component tags are not standard HTML to the Markdown parser.
-                // Exclude their syntax, but retain child prose and surrounding text.
+                // Find their syntax separately from child prose and surrounding text.
                 let mut components = component_tags(body, &text_ranges)?;
+                inline_syntax.extend(
+                    components
+                        .iter()
+                        .map(|range| range.start + offset..range.end + offset),
+                );
                 // Entity spellings can contain letters even when their visible text
                 // is punctuation. Keep those literal spans outside translation units.
                 components.extend(literal_ranges);
@@ -170,31 +175,32 @@ impl Document {
                         *range = candidate;
                     }
                 }
-                // Inline code belongs to the phrase around it. Splitting at every
-                // code span strands articles and conjunctions with no standalone
-                // translation in some languages. Preserve code through validation.
+                // Inline syntax belongs to the phrase around it. Splitting at code
+                // or component tags strands articles and conjunctions with no
+                // standalone translation. Preserve syntax through validation.
                 let mut spans = ranges
                     .iter()
                     .cloned()
                     .map(|range| (range, false))
                     .collect::<Vec<_>>();
-                spans.extend(inline_code.into_iter().map(|range| (range, true)));
+                spans.extend(inline_syntax.into_iter().map(|range| (range, true)));
                 spans.sort_by_key(|(range, _)| range.start);
                 let mut grouped: Vec<(Range<usize>, bool, bool)> = Vec::new();
-                for (range, is_code) in spans {
-                    if let Some((previous, has_code, has_prose)) = grouped.last_mut() {
-                        if (*has_code || is_code)
-                            && source[previous.end..range.start]
-                                .chars()
-                                .all(|c| c == ' ' || c == '\t')
+                for (range, is_inline) in spans {
+                    if let Some((previous, has_inline, has_prose)) = grouped.last_mut() {
+                        if (*has_inline || is_inline)
+                            && (range.start <= previous.end
+                                || source[previous.end..range.start]
+                                    .chars()
+                                    .all(|c| c == ' ' || c == '\t'))
                         {
-                            previous.end = range.end;
-                            *has_code |= is_code;
-                            *has_prose |= !is_code;
+                            previous.end = previous.end.max(range.end);
+                            *has_inline |= is_inline;
+                            *has_prose |= !is_inline;
                             continue;
                         }
                     }
-                    grouped.push((range, is_code, !is_code));
+                    grouped.push((range, is_inline, !is_inline));
                 }
                 let grouped = grouped
                     .into_iter()
@@ -454,20 +460,30 @@ impl Document {
                 let (header, body, nimble) = markdown_parts(&self.original)?;
                 let (translated_header, translated_body, translated_nimble) =
                     markdown_parts(output)?;
-                let structure = |text: &str| {
+                let structure = |text: &str| -> Result<_> {
                     let mut events = Vec::new();
                     let mut codes = Vec::new();
-                    for event in Parser::new_ext(
+                    let mut text_ranges = Vec::new();
+                    let mut code = false;
+                    for (event, range) in Parser::new_ext(
                         text,
                         Options::ENABLE_TABLES
                             | Options::ENABLE_STRIKETHROUGH
                             | Options::ENABLE_FOOTNOTES
                             | Options::ENABLE_HEADING_ATTRIBUTES,
-                    ) {
+                    )
+                    .into_offset_iter()
+                    {
                         match event {
+                            Event::Text(_) if !code => text_ranges.push(range),
                             Event::Text(_) => {}
                             Event::Code(value) => codes.push(format!("Code({value:?})")),
                             other => {
+                                match &other {
+                                    Event::Start(Tag::CodeBlock(_)) => code = true,
+                                    Event::End(TagEnd::CodeBlock) => code = false,
+                                    _ => {}
+                                }
                                 // Grammar can reorder code within prose, but never across
                                 // emphasis, links, line breaks, or block boundaries.
                                 // Sorting retains code contents and duplicate counts.
@@ -479,10 +495,14 @@ impl Document {
                     }
                     codes.sort();
                     events.append(&mut codes);
-                    events
+                    let tags = component_tags(text, &text_ranges)?
+                        .into_iter()
+                        .map(|range| text[range].to_owned())
+                        .collect::<Vec<_>>();
+                    Ok((events, tags))
                 };
                 ensure!(
-                    structure(body) == structure(translated_body),
+                    structure(body)? == structure(translated_body)?,
                     "translation changed Markdown structure, code, or markup"
                 );
                 if !header.is_empty() {
