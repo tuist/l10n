@@ -257,8 +257,8 @@ pub fn translate(
                     }
                     let units = missing[start..end]
                         .iter()
-                        .map(|i| doc.units[*i].clone())
-                        .collect::<Vec<_>>();
+                        .map(|i| doc.completion_unit(*i))
+                        .collect::<Result<Vec<_>>>()?;
                     match provider.translate(item, &units, feedback.as_deref()) {
                         Ok(output) => {
                             summary.translated_units += output.len();

@@ -1562,6 +1562,206 @@ fn markdown_keeps_entity_syntax_and_boundary_spaces_outside_translations() {
 }
 
 #[test]
+fn markdown_delimits_bare_urls_without_accepting_url_mutations() {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let source = "Add https://raw.githubusercontent.com/tuist/tuist/main/.amp/plugins/tuist-mac.ts to our workspace plugins.";
+    let captured = "https://raw.githubusercontent.com/tuist/tuist/main/.amp/plugins/tuist-mac.ts를 워크스페이스 플러그인에 추가하세요.";
+    for (source, captured, url) in [
+        (
+            source,
+            captured,
+            "https://raw.githubusercontent.com/tuist/tuist/main/.amp/plugins/tuist-mac.ts",
+        ),
+        (
+            "Add https://例え.テスト/경로/파일.ts?이름=값 to plugins.",
+            "https://例え.テスト/경로/파일.ts?이름=값을 추가하세요.",
+            "https://例え.テスト/경로/파일.ts?이름=값",
+        ),
+        (
+            "Add https://例え.テスト/경로/파일.ts to plugins.",
+            "https://例え.テスト/경로/파일.ts를 추가하세요.",
+            "https://例え.テスト/경로/파일.ts",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'ko.md'}\ntargets: [ko]\nretries: 0\n---\n",
+        );
+        write(root.path(), "source.md", &format!("{source}\n"));
+        // Replay the captured wording with the explicit URL boundary supplied
+        // in the request. The ambiguous undelimited response remains invalid.
+        let translated = captured.replace(url, &format!("<{url}>"));
+        let reply = translated.clone();
+        let provider = Provider::new(move |units, _| {
+            assert_eq!(units, [source.replace(url, &format!("<{url}>"))]);
+            vec![reply.clone()]
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(provider.count(), 1);
+        let expected = format!("{translated}\n");
+        assert_eq!(
+            fs::read_to_string(root.path().join("ko.md")).unwrap(),
+            expected
+        );
+        let links = Parser::new(&fs::read_to_string(root.path().join("ko.md")).unwrap())
+            .filter_map(|event| match event {
+                Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(links, [url]);
+        let replay = || {
+            success(
+                Command::new(env!("CARGO_BIN_EXE_l10n"))
+                    .arg("-C")
+                    .arg(root.path())
+                    .arg("translate")
+                    .env("L10N_API_URL", &provider.url)
+                    .env_remove("L10N_API_KEY")
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("GITHUB_OUTPUT")
+                    .output()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(replay()["changed"], json!([]));
+        fs::remove_file(root.path().join("ko.md")).unwrap();
+        assert_eq!(replay()["translated_units"], 0);
+        assert_eq!(
+            fs::read_to_string(root.path().join("ko.md")).unwrap(),
+            expected
+        );
+        assert_eq!(provider.count(), 1);
+        let lock = fs::read(root.path().join(".10n/source.md/ko.lock")).unwrap();
+
+        let mut mutations = vec![
+            "추가하세요.".into(),
+            captured.into(),
+            translated.replace(url, &format!("{url}변경")),
+            translated.replace(&format!("<{url}>"), &format!("{url}변경")),
+            translated.replace("https://", "http://"),
+            translated.replacen(".ts", ".js", 1),
+            translated.replacen(".ts", ".ts/다른경로", 1),
+            translated.replacen(".ts", ".ts?extra=값", 1),
+            translated.replacen(".ts", ".ts#다른위치", 1),
+            translated.replacen(".ts", ".tsX", 1),
+            translated.replacen(".ts", ".ts%2F", 1),
+            format!("{translated} https://unexpected.example"),
+            format!("{translated} {translated}"),
+            format!("{translated} {{name}}"),
+            format!("{translated} `code`"),
+            format!("{translated} <.extra />"),
+        ];
+        if url.contains("例え") {
+            mutations.extend([
+                translated.replace("例え", "変更"),
+                translated.replace("파일", "변경"),
+            ]);
+        }
+        if url.contains('?') {
+            mutations.push(translated.replace("이름=값", "이름=변경"));
+        }
+        for mutated in mutations {
+            let invalid = Provider::new(move |_, _| vec![mutated.clone()]);
+            assert!(!run(root.path(), Some(&invalid), &["translate"])
+                .status
+                .success());
+            assert_eq!(invalid.count(), 1);
+            assert_eq!(
+                fs::read_to_string(root.path().join("ko.md")).unwrap(),
+                expected
+            );
+            assert_eq!(
+                fs::read(root.path().join(".10n/source.md/ko.lock")).unwrap(),
+                lock
+            );
+        }
+    }
+}
+
+#[test]
+fn markdown_url_delimiters_preserve_literal_syntax_and_legacy_recovery() {
+    for legacy in [false, true] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'ko.md'}\ntargets: [ko]\nretries: 0\n---\n",
+        );
+        let source = "Add https://example.com/tool.ts to plugins.\n\nKeep {name}.\n\nUse `https://code.example` and [docs](https://link.example) with <https://auto.example> and <.link href=\"https://component.example\">this</.link>.\n\n**https://bold.example**\n";
+        write(root.path(), "source.md", source);
+        let provider = Provider::new(|units, index| {
+            units
+                .iter()
+                .map(|unit| {
+                    if unit.starts_with("Add ") {
+                        assert_eq!(unit, "Add <https://example.com/tool.ts> to plugins.");
+                        "<https://example.com/tool.ts>를 추가하세요.".into()
+                    } else if unit == "Keep {name}." && index == 0 {
+                        String::new()
+                    } else {
+                        unit.to_owned()
+                    }
+                })
+                .collect()
+        });
+        assert!(!run(root.path(), Some(&provider), &["translate"])
+            .status
+            .success());
+        assert_eq!(provider.count(), 1);
+        if legacy {
+            let draft = fs::read_dir(root.path().join(".l10n/resume"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let mut values: Vec<Option<String>> =
+                serde_json::from_slice(&fs::read(&draft).unwrap()).unwrap();
+            values[0] = Some("https://example.com/tool.ts 를 추가하세요.".into());
+            fs::write(draft, serde_json::to_vec(&values).unwrap()).unwrap();
+        }
+        let resumed = success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(resumed["translated_units"], 1);
+        assert_eq!(provider.count(), 2);
+        let expected = source
+            .replace(
+                "Add https://example.com/tool.ts to plugins.",
+                if legacy {
+                    "https://example.com/tool.ts 를 추가하세요."
+                } else {
+                    "<https://example.com/tool.ts>를 추가하세요."
+                },
+            )
+            .replace("**https://bold.example**", "**<https://bold.example>**");
+        assert_eq!(
+            fs::read_to_string(root.path().join("ko.md")).unwrap(),
+            expected
+        );
+        fs::remove_file(root.path().join("ko.md")).unwrap();
+        let restored = success(
+            Command::new(env!("CARGO_BIN_EXE_l10n"))
+                .args(["-C", root.path().to_str().unwrap(), "translate"])
+                .env("L10N_API_URL", &provider.url)
+                .env_remove("L10N_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("GITHUB_OUTPUT")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(restored["translated_units"], 0);
+        assert_eq!(provider.count(), 2);
+        assert_eq!(
+            fs::read_to_string(root.path().join("ko.md")).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn prose_percentages_translate_without_losing_real_printf_placeholders() {
     for (locale, budget, cap) in [
         ("ja", "ディスクの50%", "ディスクの80%"),

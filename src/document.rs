@@ -323,6 +323,14 @@ impl Document {
         Ok(restored)
     }
 
+    pub fn completion_unit(&self, index: usize) -> Result<String> {
+        if matches!(self.format.as_str(), "md" | "markdown") {
+            delimit_urls(&self.units[index])
+        } else {
+            Ok(self.units[index].clone())
+        }
+    }
+
     pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {
         let source = &self.units[index];
         if matches!(self.content, Content::Po { .. }) {
@@ -461,6 +469,10 @@ impl Document {
                 let (translated_header, translated_body, translated_nimble) =
                     markdown_parts(output)?;
                 let structure = |text: &str| -> Result<_> {
+                    // Bare URLs and explicit autolinks have the same protected
+                    // destination. Normalize both so legacy memory remains valid.
+                    let delimited = delimit_urls(text)?;
+                    let text = delimited.as_str();
                     let mut events = Vec::new();
                     let mut codes = Vec::new();
                     let mut text_ranges = Vec::new();
@@ -849,14 +861,67 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
     Ok(())
 }
 
+const PROTECTED_TOKENS: &str = r"\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22]+|`+[^`\n]+`+";
+
+// Markdown autolinks delimit the destination from attached translated prose.
+// Keep these delimiters in the output; removing them would recreate ambiguity.
+fn delimit_urls(source: &str) -> Result<String> {
+    let mut text_ranges: Vec<Range<usize>> = Vec::new();
+    let mut literal_depth = 0;
+    for (event, range) in Parser::new_ext(
+        source,
+        Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_HEADING_ATTRIBUTES,
+    )
+    .into_offset_iter()
+    {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
+                literal_depth += 1;
+            }
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => literal_depth -= 1,
+            Event::Text(_) if literal_depth == 0 => {
+                if let Some(previous) = text_ranges.last_mut().filter(|r| r.end == range.start) {
+                    previous.end = range.end;
+                } else {
+                    text_ranges.push(range);
+                }
+            }
+            _ => {}
+        }
+    }
+    let tags = component_tags(source, &text_ranges)?;
+    let tokens = Regex::new(PROTECTED_TOKENS)?;
+    let mut output = source.to_owned();
+    for range in text_ranges.iter().rev() {
+        for token in tokens
+            .find_iter(&source[range.clone()])
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let start = range.start + token.start();
+            if (token.as_str().starts_with("https://") || token.as_str().starts_with("http://"))
+                && !tags.iter().any(|tag| tag.contains(&start))
+            {
+                output.replace_range(
+                    start..range.start + token.end(),
+                    &format!("<{}>", token.as_str()),
+                );
+            }
+        }
+    }
+    Ok(output)
+}
+
 pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     ensure!(
         source.trim().is_empty() || !output.trim().is_empty(),
         "nonempty source translated to empty text"
     );
-    let re = Regex::new(
-        r"\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22]+|`+[^`\n]+`+",
-    )?;
+    let re = Regex::new(PROTECTED_TOKENS)?;
     let tokens = |text: &str| {
         let mut counts = BTreeMap::new();
         for token in re.find_iter(text) {
