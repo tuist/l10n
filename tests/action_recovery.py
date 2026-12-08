@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -133,6 +135,11 @@ class RecoveryTest(unittest.TestCase):
         if credentials:
             env["L10N_API_KEY"] = "fixture-not-a-secret"
         return self.command(checkout, "l10n", "translate", env=env, check=check)
+
+    def action_step(self, name):
+        steps = (REPO / "action.yml").read_text().split("    - name: ")
+        step = next(step for step in steps if step.startswith(name + "\n"))
+        return textwrap.dedent(step.split("      run: |\n", 1)[1])
 
     def test_fresh_rerun_reuses_pending_locks_without_credentials(self):
         checkout = self.fresh_checkout()
@@ -369,6 +376,131 @@ class RecoveryTest(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("manual changes and stale inputs", rejected.stderr)
         self.assertEqual((checkout / "de.txt").read_text(), "Human edit\n")
+
+    def test_action_cancellation_stops_active_writers_before_cache_archive(self):
+        source = [f"Hello {index}" for index in range(1000)]
+        translated_source = [s.replace("Hello", "Hallo") for s in source]
+        unfinished = [f"Welcome {index}" for index in range(40)] + ["Wait for cancellation"]
+        self.write("source.json", json.dumps(source))
+        self.write("unfinished.json", json.dumps(unfinished))
+        self.write("L10N.md", "---\nsources: {'source.json': 'de.json', 'unfinished.json': 'unfinished-de.json'}\ntargets: [de]\n---\n")
+        self.git("add", ".")
+        self.commit("add active cache writer fixture")
+        self.git("push", "--quiet", "origin", "main")
+
+        # Run the actual composite step, including its shell lifetime. Killing
+        # the CLI directly misses cancellation leaving the shell's child alive.
+        script = self.root / "translate-step.sh"
+        script.write_text(self.action_step("Translate changed content"))
+        cli = Path(self.env["PATH"].split(os.pathsep)[0]) / "l10n"
+        cli.unlink()
+        cli.write_text('#!/bin/bash\necho "$$" > "$L10N_TEST_PID"\nexec "$L10N_TEST_BINARY" "$@"\n')
+        cli.chmod(0o755)
+        pid_file = self.root / "translation.pid"
+        self.env.update(L10N_TEST_PID=str(pid_file), L10N_TEST_BINARY=str(BINARY))
+
+        for cancellation in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=cancellation):
+                self.blocked.clear()
+                self.release.clear()
+                checkout = self.fresh_checkout()
+                (checkout / ".l10n").mkdir()
+                (checkout / ".l10n/pending.json").write_text('{"retired_all": false, "paths": []}')
+                env = dict(self.env, L10N_API_KEY="fixture-not-a-secret", L10N_USE_CACHE="false",
+                           L10N_JOBS="2",
+                           GITHUB_OUTPUT=str(self.root / "step-output"))
+                with (self.root / "translation.log").open("w+") as log:
+                    process = subprocess.Popen(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                                               cwd=checkout, env=env, stdout=log, stderr=log,
+                                               start_new_session=True)
+                    try:
+                        self.assertTrue(self.blocked.wait(15), "second worker never started")
+                        cache = checkout / ".l10n/cache"
+                        deadline = time.monotonic() + 20
+                        while True:
+                            count = len(list(cache.glob("*.json")))
+                            if count:
+                                break
+                            self.assertIsNone(process.poll(), log.read())
+                            self.assertLess(time.monotonic(), deadline, "cache writer never started")
+                            time.sleep(0.001)
+                        self.assertLess(count, len(source), "missed active memory writes")
+                        process.send_signal(cancellation)
+                        process.wait(timeout=5)
+                        self.assertNotEqual(process.returncode, 0)
+                        with self.assertRaises(ProcessLookupError, msg="translation worker survived shell cancellation"):
+                            os.kill(int(pid_file.read_text()), 0)
+                        memory = {p.name: p.read_bytes() for p in cache.glob("*.json")}
+                        self.assertTrue(memory)
+                        self.assertLess(len(memory), len(source), "cancellation missed active writes")
+                        for value in memory.values():
+                            self.assertIn(json.loads(value), translated_source)
+                        self.assertFalse((checkout / "de.json").exists())
+                        self.assertFalse((checkout / ".10n/source.json/de.lock").exists())
+
+                        # A real archive, not a directory copy, must be stable and
+                        # restorable while the cancelled provider request unwinds.
+                        self.release.set()
+                        archive = self.root / "recovery.tar"
+                        self.command(checkout, "tar", "-cf", str(archive), ".l10n/cache", ".l10n/resume")
+                        self.assertEqual(memory, {p.name: p.read_bytes() for p in cache.glob("*.json")})
+                        shutil.rmtree(checkout)
+                        checkout = self.fresh_checkout()
+                        self.command(checkout, "tar", "-xf", str(archive))
+                        self.assertEqual(memory, {p.name: p.read_bytes() for p in (checkout / ".l10n/cache").glob("*.json")})
+                        before = len(self.calls)
+                        result = json.loads(self.translate(checkout, credentials=True).stdout)
+                        self.assertEqual(result["cached_units"], len(memory))
+                        self.assertEqual(result["resumed_units"], len(source) - len(memory) + 40)
+                        self.assertEqual(self.calls[before:], [["Wait for cancellation"]])
+                        self.assertEqual(json.loads((checkout / "de.json").read_text()),
+                                         translated_source)
+                        self.assertEqual(json.loads((checkout / "unfinished-de.json").read_text()),
+                                         [s.replace("Welcome", "Willkommen") for s in unfinished])
+                        before = len(self.calls)
+                        self.assertEqual(json.loads(self.translate(checkout).stdout)["skipped"], 2)
+                        self.assertEqual(len(self.calls), before)
+                    finally:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                        self.release.set()
+                        shutil.rmtree(checkout)
+
+    def test_action_collects_only_routed_paths_after_success_and_retirement(self):
+        checkout = self.fresh_checkout()
+        (checkout / ".l10n").mkdir()
+        pending = checkout / ".l10n/pending.json"
+        pending.write_text('{"retired_all": false, "paths": ["pending.txt"]}')
+        output = self.root / "step-output"
+        translation_output = self.root / "translation-output"
+        translation_output.touch()
+        env = dict(self.env, L10N_API_KEY="fixture-not-a-secret", L10N_USE_CACHE="false",
+                   L10N_JOBS="2", GITHUB_OUTPUT=str(translation_output))
+        for mode in ("translated", "unchanged", "retired"):
+            with self.subTest(mode=mode):
+                if mode != "translated":
+                    env.pop("L10N_API_KEY", None)
+                    before = len(self.calls)
+                if mode == "retired":
+                    pending.write_text('{"retired_all": true, "paths": ["retired.txt"]}')
+                    (checkout / "source.txt").write_text("Uncached source must not run")
+                self.command(checkout, "bash", "-eo", "pipefail", "-c",
+                             self.action_step("Translate changed content"), env=env)
+                self.command(checkout, "bash", "-eo", "pipefail", "-c",
+                             self.action_step("Collect translated paths"),
+                             env=dict(env, GITHUB_OUTPUT=str(output)))
+                lines = output.read_text().splitlines()
+                self.assertEqual(lines[-1], lines[0].removeprefix("paths<<"))
+                expected = {".10n/**/*.lock", "retired.txt" if mode == "retired" else "pending.txt"}
+                if mode == "translated":
+                    expected.update({"de.txt", ".10n/source.txt/de.lock"})
+                else:
+                    self.assertEqual(len(self.calls), before)
+                self.assertEqual(set(lines[1:-1]), expected)
+                output.unlink()
 
     def test_cancelled_file_resumes_drafts_on_a_fresh_runner(self):
         source = [f"Hello {index}" for index in range(40)] + ["Wait for cancellation"]
