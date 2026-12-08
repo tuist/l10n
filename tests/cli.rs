@@ -1134,6 +1134,187 @@ fn component_phrases_do_not_strand_articles_and_preserve_exact_tag_syntax() {
 }
 
 #[test]
+fn captured_turkish_component_reordering_preserves_structure_and_recovery() {
+    // Public source from tuist/tuist a4a65ba3767cab44a6d0d814f6fbcd2585d1ec41,
+    // replayed with the completed Turkish response for unit 4, without inference.
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/component-reordering.json")).unwrap();
+    let source = fixture["source"].as_str().unwrap().to_owned();
+    let unit = fixture["unit"].as_str().unwrap().to_owned();
+    let translation = fixture["translation"].as_str().unwrap().to_owned();
+    let expected = source.replacen(&unit, &translation, 1);
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'tr.md'}\ntargets: [tr]\nfrontmatter: translate\nretries: 0\n---\n",
+    );
+    write(root.path(), "source.md", &source);
+    let provider = Provider::new(move |units, _| {
+        units
+            .iter()
+            .map(|text| {
+                if text == &unit {
+                    translation.clone()
+                } else {
+                    text.clone()
+                }
+            })
+            .collect()
+    });
+    success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(root.path().join("tr.md")).unwrap(),
+        expected
+    );
+    let count = provider.count();
+    assert_eq!(
+        success(
+            Command::new(env!("CARGO_BIN_EXE_l10n"))
+                .args(["-C", root.path().to_str().unwrap(), "translate"])
+                .env("L10N_API_URL", &provider.url)
+                .env_remove("L10N_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .output()
+                .unwrap(),
+        )["skipped"],
+        1
+    );
+    assert_eq!(provider.count(), count);
+}
+
+#[test]
+fn component_reordering_keeps_complete_subtrees_inside_markdown_scopes() {
+    let first = "<.link href=\"/first\">one `first` <.badge kind=\"one\" /></.link>";
+    let second = "<.link href=\"/second\">two `second` <.badge kind=\"two\" /></.link>";
+    for (template, allowed) in [
+        ("LEFT and RIGHT", true),
+        ("<.outer>LEFT and RIGHT</.outer>", true),
+        ("<.outer>\n\nLEFT and RIGHT\n\n</.outer>", true),
+        ("LEFT **RIGHT**", false),
+        ("**LEFT** RIGHT", false),
+        ("LEFT [RIGHT](/destination)", false),
+        ("LEFT\nRIGHT", false),
+        ("LEFT  \nRIGHT", false),
+        ("LEFT\n\nRIGHT", false),
+        ("LEFT\n\n```text\nunchanged\n```\n\nRIGHT", false),
+        (
+            "<.outer kind=\"one\">LEFT</.outer> <.outer kind=\"two\">RIGHT</.outer>",
+            false,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'tr.md'}\ntargets: [tr]\nretries: 0\n---\n",
+        );
+        let source = format!(
+            "{}\n",
+            template.replace("LEFT", first).replace("RIGHT", second)
+        );
+        write(root.path(), "source.md", &source);
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    unit.replace(first, "\0")
+                        .replace(second, first)
+                        .replace('\0', second)
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if allowed {
+            success(result);
+            assert_eq!(
+                fs::read_to_string(root.path().join("tr.md")).unwrap(),
+                format!(
+                    "{}\n",
+                    template.replace("LEFT", second).replace("RIGHT", first)
+                )
+            );
+        } else {
+            assert!(!result.status.success(), "accepted movement in {template}");
+            assert!(!root.path().join("tr.md").exists());
+        }
+    }
+}
+
+#[test]
+fn component_validation_rejects_mutations_and_malformed_trees() {
+    let source = "Read <.outer><.link href=\"/경로?x=1\">one `first` <.badge kind=\"one\" /></.link> and <.link href=\"/second\">two `second` <.badge kind=\"two\" /></.link></.outer> with {name} at https://example.com/경로?x=1 now.\n";
+    let tree = &source[..source.find(" with ").unwrap()];
+    let swapped_code = tree
+        .replace("`first`", "\0")
+        .replace("`second`", "`first`")
+        .replace('\0', "`second`");
+    let swapped_children = tree
+        .replace("kind=\"one\"", "\0")
+        .replace("kind=\"two\"", "kind=\"one\"")
+        .replace('\0', "kind=\"two\"");
+    for (from, to) in [
+        ("/경로?x=1", "/경로추가?x=1"),
+        ("?x=1", "?x=2"),
+        ("href=", "other="),
+        (
+            "https://example.com/경로?x=1",
+            "https://example.com/경로?x=1추가",
+        ),
+        ("{name}", "{other}"),
+        ("`first`", "`changed`"),
+        ("`first`", ""),
+        ("`first`", "`first` `first`"),
+        ("one `first`", "one `second`"),
+        ("<.badge kind=\"one\" />", "<.badge kind=\"two\" />"),
+        ("</.link>", ""),
+        ("</.outer>", "</.outer><.extra />"),
+        ("</.outer>", "</.outer><.extra"),
+        ("</.link></.outer>", "</.outer></.link>"),
+        ("</.outer>", "</.outer></.extra>"),
+        ("<.outer>", "<.outer><.outer>"),
+    ]
+    .into_iter()
+    .chain([
+        (tree, swapped_code.as_str()),
+        (tree, swapped_children.as_str()),
+    ]) {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'tr.md'}\ntargets: [tr]\nretries: 0\n---\n",
+        );
+        write(root.path(), "source.md", source);
+        let changed = Arc::new(AtomicBool::new(false));
+        let captured = changed.clone();
+        let (original, replacement) = (from.to_owned(), to.to_owned());
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let result = unit.replace(&original, &replacement);
+                    if result != *unit {
+                        captured.store(true, Ordering::Relaxed);
+                    }
+                    result
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        assert!(
+            changed.load(Ordering::Relaxed),
+            "mutation never reached provider: {from:?}"
+        );
+        assert!(
+            !result.status.success(),
+            "accepted mutation {from:?} -> {to:?}"
+        );
+        assert!(!root.path().join("tr.md").exists());
+    }
+}
+
+#[test]
 fn atlas_correlation_is_allowlisted_and_does_not_change_retry_feedback() {
     let digest = "0123456789abcdef".repeat(4);
     for header in [digest.as_str(), "PRIVATE_HEADER_SENTINEL", &"a".repeat(65)] {

@@ -468,53 +468,8 @@ impl Document {
                 let (header, body, nimble) = markdown_parts(&self.original)?;
                 let (translated_header, translated_body, translated_nimble) =
                     markdown_parts(output)?;
-                let structure = |text: &str| -> Result<_> {
-                    // Bare URLs and explicit autolinks have the same protected
-                    // destination. Normalize both so legacy memory remains valid.
-                    let delimited = delimit_urls(text)?;
-                    let text = delimited.as_str();
-                    let mut events = Vec::new();
-                    let mut codes = Vec::new();
-                    let mut text_ranges = Vec::new();
-                    let mut code = false;
-                    for (event, range) in Parser::new_ext(
-                        text,
-                        Options::ENABLE_TABLES
-                            | Options::ENABLE_STRIKETHROUGH
-                            | Options::ENABLE_FOOTNOTES
-                            | Options::ENABLE_HEADING_ATTRIBUTES,
-                    )
-                    .into_offset_iter()
-                    {
-                        match event {
-                            Event::Text(_) if !code => text_ranges.push(range),
-                            Event::Text(_) => {}
-                            Event::Code(value) => codes.push(format!("Code({value:?})")),
-                            other => {
-                                match &other {
-                                    Event::Start(Tag::CodeBlock(_)) => code = true,
-                                    Event::End(TagEnd::CodeBlock) => code = false,
-                                    _ => {}
-                                }
-                                // Grammar can reorder code within prose, but never across
-                                // emphasis, links, line breaks, or block boundaries.
-                                // Sorting retains code contents and duplicate counts.
-                                codes.sort();
-                                events.append(&mut codes);
-                                events.push(format!("{other:?}"));
-                            }
-                        }
-                    }
-                    codes.sort();
-                    events.append(&mut codes);
-                    let tags = component_tags(text, &text_ranges)?
-                        .into_iter()
-                        .map(|range| text[range].to_owned())
-                        .collect::<Vec<_>>();
-                    Ok((events, tags))
-                };
                 ensure!(
-                    structure(body)? == structure(translated_body)?,
+                    markdown_structure(body)? == markdown_structure(translated_body)?,
                     "translation changed Markdown structure, code, or markup"
                 );
                 if !header.is_empty() {
@@ -613,9 +568,132 @@ impl Document {
     }
 }
 
+fn markdown_structure(text: &str) -> Result<Vec<String>> {
+    // Bare URLs and explicit autolinks share their protected destination,
+    // including when validating legacy memory.
+    let delimited = delimit_urls(text)?;
+    let text = delimited.as_str();
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_HEADING_ATTRIBUTES;
+    let mut text_ranges = Vec::new();
+    let mut code = false;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code = true,
+            Event::End(TagEnd::CodeBlock) => code = false,
+            Event::Text(_) if !code => text_ranges.push(range),
+            _ => {}
+        }
+    }
+    let tags = component_tags(text, &text_ranges)?;
+    let mut masked = text.to_owned();
+    for range in tags.iter().rev() {
+        // Attributes are opaque syntax, not Markdown. Punctuation preserves
+        // delimiter flanking and byte offsets without introducing new markup.
+        masked.replace_range(range.clone(), &"@".repeat(range.len()));
+    }
+
+    #[derive(Default)]
+    struct Scope<'a> {
+        opening: &'a str,
+        context: Vec<usize>,
+        events: Vec<String>,
+        inline: Vec<String>,
+        multiline: bool,
+    }
+    impl Scope<'_> {
+        fn boundary(&mut self, event: String) {
+            self.inline.sort();
+            self.events.append(&mut self.inline);
+            self.events.push(event);
+        }
+        fn finish(mut self) -> Vec<String> {
+            self.inline.sort();
+            self.events.append(&mut self.inline);
+            self.events
+        }
+    }
+
+    let name = Regex::new(r"^</?\.([A-Za-z_][A-Za-z0-9_.-]*)")?;
+    let mut tags = tags.into_iter().peekable();
+    let mut scopes = vec![Scope::default()];
+    let mut context = Vec::new();
+    let mut next_context = 0usize;
+    for (event, range) in Parser::new_ext(&masked, options).into_offset_iter() {
+        match event {
+            Event::Text(_) => {
+                while tags.peek().is_some_and(|tag| range.contains(&tag.start)) {
+                    let tag = &text[tags.next().unwrap()];
+                    if tag.starts_with("</") {
+                        ensure!(scopes.len() > 1, "unmatched component closing tag");
+                        let scope = scopes.pop().unwrap();
+                        ensure!(
+                            name.captures(scope.opening).unwrap()[1]
+                                == name.captures(tag).unwrap()[1],
+                            "mismatched component closing tag"
+                        );
+                        let movable = scope.context == context && !scope.multiline;
+                        let opening = scope.opening;
+                        let component =
+                            format!("Component({opening:?}, {:?}, {tag:?})", scope.finish());
+                        let parent = scopes.last_mut().unwrap();
+                        if movable {
+                            parent.inline.push(component);
+                        } else {
+                            parent.boundary(component);
+                        }
+                    } else if tag.ends_with("/>") {
+                        scopes
+                            .last_mut()
+                            .unwrap()
+                            .inline
+                            .push(format!("Component({tag:?})"));
+                    } else {
+                        scopes.push(Scope {
+                            opening: tag,
+                            context: context.clone(),
+                            ..Scope::default()
+                        });
+                    }
+                }
+            }
+            Event::Code(value) => scopes
+                .last_mut()
+                .unwrap()
+                .inline
+                .push(format!("Code({value:?})")),
+            other => {
+                match &other {
+                    Event::Start(_) => {
+                        next_context += 1;
+                        context.push(next_context);
+                    }
+                    Event::End(_) => {
+                        context.pop();
+                    }
+                    Event::SoftBreak | Event::HardBreak => {
+                        for scope in &mut scopes {
+                            scope.multiline = true;
+                        }
+                    }
+                    _ => {}
+                }
+                // Complete components and code may reorder only within prose.
+                // Every Markdown boundary flushes that scope's movable items.
+                scopes.last_mut().unwrap().boundary(format!("{other:?}"));
+            }
+        }
+    }
+    ensure!(tags.next().is_none(), "component crossed Markdown syntax");
+    ensure!(scopes.len() == 1, "unclosed component tag");
+    Ok(scopes.pop().unwrap().finish())
+}
+
 fn component_tags(body: &str, text_ranges: &[Range<usize>]) -> Result<Vec<Range<usize>>> {
     let mut tags: Vec<Range<usize>> = Vec::new();
-    let opening = Regex::new(r"</?\.[A-Za-z_][A-Za-z0-9_.-]*(?:[\s/>])")?;
+    let opening = Regex::new(r"</?\.[A-Za-z_][A-Za-z0-9_.-]*(?:[\s/>]|$)")?;
     for tag in opening.find_iter(body) {
         if !text_ranges.iter().any(|range| range.contains(&tag.start()))
             || tags
@@ -649,6 +727,10 @@ fn component_tags(body: &str, text_ranges: &[Range<usize>]) -> Result<Vec<Range<
                 _ => {}
             }
         }
+        ensure!(
+            tags.last().is_some_and(|range| range.start == tag.start()),
+            "unterminated component tag"
+        );
     }
     Ok(tags)
 }
