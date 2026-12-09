@@ -1468,6 +1468,8 @@ fn markdown_translates_phrases_across_inline_code_without_allowing_empty_or_chan
                             translated.into()
                         }
                     }
+                    "The {L10N_CODE_0_0} environment variable ({L10N_CODE_0_1} or {L10N_CODE_0_2}) takes precedence over {L10N_CODE_0_3}. This option applies on Xcode 27 and later." =>
+                        "環境變數 {L10N_CODE_0_0}（{L10N_CODE_0_1} 或 {L10N_CODE_0_2}）優先於 {L10N_CODE_0_3}。此選項適用於 Xcode 27 及更新版本。".into(),
                     "The `FLAG`" => "`FLAG` 旗標".into(),
                     "`MODE` behavior." => "`MODE` 行為。".into(),
                     // This reproduces the observed provider behavior on isolated articles.
@@ -1485,6 +1487,246 @@ fn markdown_translates_phrases_across_inline_code_without_allowing_empty_or_chan
             1
         );
         assert_eq!(provider.count(), before);
+    }
+}
+
+#[test]
+fn captured_spanish_inline_code_repairs_resume_without_changing_recovery_keys() {
+    // Public rust.md and exact failed-run guidance at tuist/tuist 5d68d22.
+    // The raw target is captured; the marker response simulates a compliant repair,
+    // not a live-model reliability measurement.
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/spanish-inline-code.json")).unwrap();
+    let source = fixture["source"].as_str().unwrap();
+    let source_path = fixture["source_path"].as_str().unwrap();
+    let output_path = fixture["output_path"].as_str().unwrap();
+    let context = fixture["context"].as_str().unwrap();
+    let unit = "`.cargo/config.toml`) and toolchain pins (`rust-toolchain`";
+    let captured = ".cargo/config.toml`) y pins de toolchain (`rust-toolchain`";
+    let translated = "`.cargo/config.toml`) y pins de toolchain (`rust-toolchain`";
+    let shielded = "{L10N_CODE_25_0}) and toolchain pins ({L10N_CODE_25_1}";
+    let repaired = "{L10N_CODE_25_0}) y pins de toolchain ({L10N_CODE_25_1}";
+    let root = TempDir::new().unwrap();
+    write(root.path(), "L10N.md", &format!(
+        "---\nmodel: Translator\nsources: {{'{source_path}': '{output_path}'}}\ntargets: {{es: Spanish}}\nfrontmatter: translate\nretries: 2\n---\n{}",
+        context.strip_suffix("\n\n").unwrap(),
+    ));
+    write(root.path(), source_path, source);
+    assert_eq!(
+        success(run(root.path(), None, &["plan"]))[0]["context"],
+        context
+    );
+    let allow_repair = Arc::new(AtomicBool::new(false));
+    let repair = allow_repair.clone();
+    let provider = Provider::new(move |units, _| {
+        units
+            .iter()
+            .map(|text| {
+                if text == shielded && repair.load(Ordering::Relaxed) {
+                    repaired.to_owned()
+                } else if text == unit || text == shielded {
+                    captured.to_owned()
+                } else {
+                    text.clone()
+                }
+            })
+            .collect()
+    });
+    let rejected = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid translation unit 26"));
+    assert!(!root.path().join(output_path).exists());
+    let lock_path = format!(".10n/{source_path}/es.lock");
+    assert!(!root.path().join(&lock_path).exists());
+    let draft = fs::read_dir(root.path().join(".l10n/resume"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let staged: Vec<Option<String>> = serde_json::from_slice(&fs::read(draft).unwrap()).unwrap();
+    assert_eq!(staged.len(), 68);
+    assert_eq!(staged.iter().filter(|text| text.is_some()).count(), 67);
+    assert!(staged[25].is_none());
+    let before = provider.count();
+    allow_repair.store(true, Ordering::Relaxed);
+    let result = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(result["resumed_units"], 67);
+    assert_eq!(provider.count() - before, 2);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(requests[before]["messages"][1]["content"].as_str().unwrap())
+            .unwrap(),
+        json!([unit])
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            requests[before + 1]["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        json!([shielded])
+    );
+    assert_eq!(
+        requests[0]["messages"][0],
+        requests[before + 1]["messages"][0]
+    );
+    drop(requests);
+    let expected = source.replacen(unit, translated, 1);
+    assert_eq!(
+        fs::read_to_string(root.path().join(output_path)).unwrap(),
+        expected
+    );
+    let lock = fs::read(root.path().join(&lock_path)).unwrap();
+    let replay = || {
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .args(["-C", root.path().to_str().unwrap(), "translate"])
+            .env("L10N_API_URL", &provider.url)
+            .env_remove("L10N_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(replay())["skipped"], 1);
+    assert_eq!(fs::read(root.path().join(&lock_path)).unwrap(), lock);
+    // Memory holds restored code, never request-only markers.
+    fs::remove_file(root.path().join(output_path)).unwrap();
+    fs::remove_file(root.path().join(&lock_path)).unwrap();
+    assert_eq!(success(replay())["cached_units"], 68);
+    assert_eq!(
+        fs::read_to_string(root.path().join(output_path)).unwrap(),
+        expected
+    );
+    write(root.path(), output_path, "Manual translation\n");
+    assert_eq!(success(replay())["skipped"], 1);
+    write(
+        root.path(),
+        source_path,
+        &format!("{source}\nMore prose.\n"),
+    );
+    let rejected = replay();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("manual changes"));
+    assert_eq!(
+        fs::read_to_string(root.path().join(output_path)).unwrap(),
+        "Manual translation\n"
+    );
+    assert_eq!(provider.count(), before + 2);
+}
+
+#[test]
+fn markdown_code_repairs_preserve_exact_tokens_and_scopes() {
+    let source = "Use `FIRST` and `SECOND` here.";
+    let shielded = "Use {L10N_CODE_0_0} and {L10N_CODE_0_1} here.";
+    let mut cases = vec![
+        (
+            source,
+            shielded,
+            "Aquí use {L10N_CODE_0_1} y {L10N_CODE_0_0}.".to_owned(),
+            Some("Aquí use `SECOND` y `FIRST`."),
+        ),
+        (
+            "Use `{L10N_CODE_0_0}` and ``a ` b`` beside {L10N_CODE_0_0}.",
+            "Use {L10N_CODE_0__0} and {L10N_CODE_0__1} beside {L10N_CODE_0_0}.",
+            "Use {L10N_CODE_0__0} and {L10N_CODE_0__1} beside {L10N_CODE_0_0}.".into(),
+            Some("Use `{L10N_CODE_0_0}` and ``a ` b`` beside {L10N_CODE_0_0}."),
+        ),
+        (
+            "Use `` first\nsecond `` here.",
+            "Use {L10N_CODE_0_0} here.",
+            "Use {L10N_CODE_0_0} here.".into(),
+            Some("Use `` first\nsecond `` here."),
+        ),
+        (
+            "Use `SAME` and `SAME` here.",
+            shielded,
+            "Use {L10N_CODE_0_0} and {L10N_CODE_0_0} here.".into(),
+            None,
+        ),
+        (
+            "Use <.link href=\"/first\">`FIRST` option</.link> and `SECOND` here.",
+            "Use <.link href=\"/first\">{L10N_CODE_0_0} option</.link> and {L10N_CODE_0_1} here.",
+            "Use <.link href=\"/first\">{L10N_CODE_0_0} option</.link> and {L10N_CODE_0_1} here."
+                .into(),
+            Some("Use <.link href=\"/first\">`FIRST` option</.link> and `SECOND` here."),
+        ),
+        // Restoring the same code multiset must not move it across a component.
+        (
+            "Use <.link href=\"/first\">`FIRST` option</.link> and `SECOND` here.",
+            "Use <.link href=\"/first\">{L10N_CODE_0_0} option</.link> and {L10N_CODE_0_1} here.",
+            "Use <.link href=\"/first\">{L10N_CODE_0_1} option</.link> and {L10N_CODE_0_0} here."
+                .into(),
+            None,
+        ),
+    ];
+    for invalid in [
+        shielded.replace("{L10N_CODE_0_0}", ""),
+        shielded.replace("{L10N_CODE_0_0}", "{L10N_CODE_0_0}{L10N_CODE_0_0}"),
+        shielded.replace("{L10N_CODE_0_0}", "{L10N_CODE_0_9}"),
+        shielded.replace("{L10N_CODE_0_0}", "L10N_CODE_0_0}"),
+        shielded.replace("{L10N_CODE_0_0}", "`CHANGED`"),
+        shielded.replace("{L10N_CODE_0_0}", "`{L10N_CODE_0_0}`"),
+        shielded.replace("{L10N_CODE_0_0}", "**{L10N_CODE_0_0}**"),
+        format!("{shielded} `EXTRA`"),
+    ] {
+        cases.push((source, shielded, invalid, None));
+    }
+    let mixed = "Use `FIRST` with https://例え.テスト/道?name=値&mode=1 and {name} %1$s <.badge kind=\"stable\" />.";
+    let mixed_shielded = "Use {L10N_CODE_0_0} with <https://例え.テスト/道?name=値&mode=1> and {name} %1$s <.badge kind=\"stable\" />";
+    cases.push((mixed, mixed_shielded, mixed_shielded.into(), Some("Use `FIRST` with <https://例え.テスト/道?name=値&mode=1> and {name} %1$s <.badge kind=\"stable\" />.")));
+    for (from, to) in [
+        ("/道", "/違"),
+        ("name=値", "name=違"),
+        ("{name}", "{other}"),
+        ("%1$s", "%1$d"),
+        ("kind=\"stable\"", "kind=\"changed\""),
+    ] {
+        cases.push((
+            mixed,
+            mixed_shielded,
+            mixed_shielded.replace(from, to),
+            None,
+        ));
+    }
+    for (source, expected_request, response, expected) in cases {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'es.md'}\ntargets: [es]\nretries: 1\n---\n",
+        );
+        write(root.path(), "source.md", &format!("{source}\n"));
+        let returned = response.clone();
+        let provider = Provider::new(move |units, index| {
+            if index == 0 {
+                units.iter().map(|text| text.replacen('`', "", 1)).collect()
+            } else {
+                vec![returned.clone()]
+            }
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        assert_eq!(provider.count(), 2, "{source}");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                provider.requests.lock().unwrap()[1]["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            json!([expected_request]),
+        );
+        if let Some(expected) = expected {
+            success(result);
+            assert_eq!(
+                fs::read_to_string(root.path().join("es.md")).unwrap(),
+                format!("{expected}\n")
+            );
+        } else {
+            assert!(!result.status.success(), "accepted {response}");
+            assert!(!root.path().join("es.md").exists());
+            assert!(!root.path().join(".10n/source.md/es.lock").exists());
+        }
     }
 }
 

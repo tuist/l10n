@@ -323,12 +323,36 @@ impl Document {
         Ok(restored)
     }
 
-    pub fn completion_unit(&self, index: usize) -> Result<String> {
+    pub fn completion_unit(&self, index: usize, repair: bool) -> Result<String> {
         if matches!(self.format.as_str(), "md" | "markdown") {
-            delimit_urls(&self.units[index])
+            let text = delimit_urls(&self.units[index])?;
+            Ok(if repair {
+                shield_inline_code(&text, index).0
+            } else {
+                text
+            })
         } else {
             Ok(self.units[index].clone())
         }
+    }
+
+    pub fn restore_completion(&self, index: usize, output: &str, repair: bool) -> Result<String> {
+        if repair && matches!(self.format.as_str(), "md" | "markdown") {
+            let text = delimit_urls(&self.units[index])?;
+            let (shielded, codes) = shield_inline_code(&text, index);
+            if !codes.is_empty() {
+                // Reject missing, repeated or unknown markers before decoding.
+                // Restored code must still pass ordinary in-context validation.
+                validate_tokens(&shielded, output)
+                    .with_context(|| format!("invalid translation unit {}", index + 1))?;
+                let mut restored = output.to_owned();
+                for (marker, code) in codes {
+                    restored = restored.replace(&marker, &code);
+                }
+                return Ok(restored);
+            }
+        }
+        Ok(output.to_owned())
     }
 
     pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {
@@ -944,6 +968,25 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
 }
 
 const PROTECTED_TOKENS: &str = r"\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22]+|`+[^`\n]+`+";
+
+fn shield_inline_code(source: &str, index: usize) -> (String, Vec<(String, String)>) {
+    let mut prefix = format!("{{L10N_CODE_{index}_");
+    while source.contains(&prefix) {
+        prefix.push('_');
+    }
+    let ranges = Parser::new(source)
+        .into_offset_iter()
+        .filter_map(|(event, range)| matches!(event, Event::Code(_)).then_some(range))
+        .collect::<Vec<_>>();
+    let mut text = source.to_owned();
+    let mut codes = Vec::new();
+    for (number, range) in ranges.into_iter().enumerate().rev() {
+        let marker = format!("{prefix}{number}}}");
+        codes.push((marker.clone(), source[range.clone()].to_owned()));
+        text.replace_range(range, &marker);
+    }
+    (text, codes)
+}
 
 // Markdown autolinks delimit the destination from attached translated prose.
 // Keep these delimiters in the output; removing them would recreate ambiguity.

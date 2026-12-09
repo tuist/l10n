@@ -257,15 +257,20 @@ pub fn translate(
                     }
                     let units = missing[start..end]
                         .iter()
-                        .map(|i| doc.completion_unit(*i))
+                        .map(|i| doc.completion_unit(*i, attempt > 0))
                         .collect::<Result<Vec<_>>>()?;
                     match provider.translate(item, &units, feedback.as_deref()) {
                         Ok(output) => {
                             summary.translated_units += output.len();
                             for (index, text) in missing[start..end].iter().zip(output) {
                                 // Keep valid pieces on both sides of a rejection for the next attempt.
-                                match doc.validate_unit(*index, &text) {
-                                    Ok(()) => translated[*index] = Some(text),
+                                match doc.restore_completion(*index, &text, attempt > 0).and_then(
+                                    |text| {
+                                        doc.validate_unit(*index, &text)?;
+                                        Ok(text)
+                                    },
+                                ) {
+                                    Ok(text) => translated[*index] = Some(text),
                                     Err(error) => {
                                         invalid.get_or_insert(error);
                                     }

@@ -68,7 +68,7 @@ impl Provider {
             json!({"role":"user","content":serde_json::to_string(units)?}),
         ];
         if let Some(error) = feedback {
-            messages.push(json!({"role":"user","content":format!("The previous candidate failed validation: {error}. Correct the supplied inputs and return their complete JSON array; already validated inputs may have been omitted and positions may differ from the previous request.")}));
+            messages.push(json!({"role":"user","content":format!("The previous candidate failed validation: {error}. Correct the supplied inputs and return their complete JSON array; already validated inputs may have been omitted and positions may differ from the previous request. On Markdown repairs, {{L10N_CODE_...}} placeholders stand for inline code. Copy them exactly with the same counts and without adding backticks; l10n restores the original code after translation.")}));
         }
         let mut payload = json!({"model":item.model,"messages":messages});
         if self.structured_output {
