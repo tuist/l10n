@@ -2185,6 +2185,97 @@ fn markdown_url_delimiters_preserve_literal_syntax_and_legacy_recovery() {
 }
 
 #[test]
+fn prose_percentage_before_a_single_letter_preserves_printf_tokens() {
+    // Captured Spanish completion from the public coverage guide, replayed offline.
+    let source = "It fails the run with exit status 3 when the total falls below the threshold, which is 90% unless you set one:";
+    let translated = "Falla la ejecución con estado de salida 3 cuando el total cae por debajo del umbral, que es del 90% a menos que configures uno:";
+    for (input, output, valid) in [
+        (source.to_owned(), translated.to_owned(), true),
+        (
+            "Threshold: 90%.".into(),
+            "Umbral: 90% a menos.".into(),
+            true,
+        ),
+        (
+            "Threshold: 90 % of the total.".into(),
+            "Umbral: 90 % a menos.".into(),
+            true,
+        ),
+        (
+            format!("{source} Formats: % a % d %s %1$@ %.2f 50%d % 4dunits."),
+            format!("{translated} Formats: % a % d %s %1$@ %.2f 50%d % 4dunits."),
+            true,
+        ),
+        ("Format: 90% a".into(), "Formato: 90% d".into(), false),
+        ("Format: 90% d".into(), "Formato: 90%d".into(), false),
+        (
+            format!("{source} Format: % a"),
+            translated.to_owned(),
+            false,
+        ),
+        (
+            format!("{source} Format: % d"),
+            format!("{translated} Formato: %a"),
+            false,
+        ),
+        (
+            "Threshold: 80% unless set.".into(),
+            "Umbral: 90% a menos.".into(),
+            false,
+        ),
+        (
+            format!("{source} Format: 90% d"),
+            translated.to_owned(),
+            false,
+        ),
+        (
+            format!("{source} Keep {{name}} `code` https://example.com/path?q=1"),
+            format!("{translated} Keep {{other}} `code` https://example.com/path?q=1"),
+            false,
+        ),
+        (
+            format!("{source} Keep `code`"),
+            format!("{translated} Keep `changed`"),
+            false,
+        ),
+        (
+            format!("{source} https://example.com/path?q=1"),
+            format!("{translated} https://example.com/path?q=2"),
+            false,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.md': 'output.md'}\ntargets: [es]\nretries: 0\n---\n",
+        );
+        write(root.path(), "source.md", &format!("{input}\n"));
+        let expected = output.clone();
+        let provider = Provider::new(move |units, _| {
+            assert_eq!(units.len(), 1);
+            vec![output.clone()]
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if valid {
+            success(result);
+            assert_eq!(
+                fs::read_to_string(root.path().join("output.md")).unwrap(),
+                format!("{expected}\n")
+            );
+            // An unchanged rerun must reuse the validated translation without inference.
+            let calls = provider.count();
+            success(run(root.path(), Some(&provider), &["translate"]));
+            assert_eq!(provider.count(), calls);
+        } else {
+            assert!(!result.status.success(), "accepted mutation: {input}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("protected tokens"));
+            assert!(!root.path().join("output.md").exists());
+        }
+    }
+}
+
+#[test]
 fn prose_percentages_translate_without_losing_real_printf_placeholders() {
     for (locale, budget, cap) in [
         ("ja", "ディスクの50%", "ディスクの80%"),

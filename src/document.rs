@@ -1048,7 +1048,7 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     );
     let re = Regex::new(PROTECTED_TOKENS)?;
     let tokens = |text: &str| {
-        let mut counts = BTreeMap::new();
+        let mut matches = Vec::new();
         for token in re.find_iter(text) {
             // A numeric percentage followed by a word ("50% of", "50 % del")
             // is prose, not a space-flag conversion at the start of that word.
@@ -1066,12 +1066,48 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
             {
                 continue;
             }
-            *counts.entry(token.as_str().to_owned()).or_insert(0usize) += 1;
+            matches.push((token.range(), token.as_str().to_owned()));
+        }
+        matches
+    };
+    let expected = tokens(source);
+    let mut actual = tokens(output);
+    // A one-letter word after a percentage ("90% a menos") also looks like
+    // printf. Only disambiguate values already used as prose in the source.
+    // If that value also occurs inside a protected token, keep it ambiguous:
+    // prose must never stand in for a missing printf argument, code, or URL.
+    let percentages = Regex::new(r"([0-9]+(?:[.,][0-9]+)?)[ \t]*%")?;
+    let mut prose_percentages = BTreeMap::new();
+    for percentage in percentages.captures_iter(source) {
+        let range = percentage.get(0).unwrap().range();
+        let prose = !expected
+            .iter()
+            .any(|(token, _)| token.start < range.end && range.start < token.end);
+        let allowed = prose_percentages
+            .entry(percentage[1].to_owned())
+            .or_insert(true);
+        *allowed &= prose;
+    }
+    for percentage in percentages.captures_iter(output) {
+        if prose_percentages.get(&percentage[1]) != Some(&true) {
+            continue;
+        }
+        let percent = percentage.get(0).unwrap().end() - 1;
+        actual.retain(|(range, token)| {
+            !(range.start == percent
+                && token.starts_with("% ")
+                && token[1..].trim_start_matches(' ').len() == 1)
+        });
+    }
+    let counts = |tokens: Vec<(Range<usize>, String)>| {
+        let mut counts = BTreeMap::new();
+        for (_, token) in tokens {
+            *counts.entry(token).or_insert(0usize) += 1;
         }
         counts
     };
-    let expected = tokens(source);
-    let actual = tokens(output);
+    let expected = counts(expected);
+    let actual = counts(actual);
     let missing: usize = expected
         .iter()
         .map(|(token, count)| count.saturating_sub(*actual.get(token).unwrap_or(&0)))
