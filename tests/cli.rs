@@ -2356,6 +2356,164 @@ fn markdown_preserves_emphasis_boundary_punctuation_without_splitting_tokens() {
 }
 
 #[test]
+fn incomplete_completions_retry_smaller_batches_without_accepting_partial_text() {
+    for reason in [json!(null), json!("length")] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'source.json': 'de.json'}\ntargets: [de]\nretries: 2\n---\n",
+        );
+        let source = (0..85)
+            .map(|i| format!("Hello {i} {{name}}"))
+            .collect::<Vec<_>>();
+        write(
+            root.path(),
+            "source.json",
+            &serde_json::to_string(&source).unwrap(),
+        );
+        let provider = Provider::with_response(move |units, index| {
+            if units.first().is_some_and(|unit| unit == "Hello 0 {name}") && units.len() > 10 {
+                // Even a parseable array with intact protected tokens is not a
+                // completed response. None of these candidates may be staged.
+                return json!({"choices": [{"finish_reason": reason, "message": {"content": serde_json::to_string(&units.iter().map(|unit| format!("PRIVATE_PARTIAL {unit}")).collect::<Vec<_>>()).unwrap()}}]});
+            }
+            json!({"choices": [{"finish_reason": "stop", "message": {"content": serde_json::to_string(&german(units, index)).unwrap()}}]})
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("PRIVATE_PARTIAL"));
+        success(result);
+        let expected = source
+            .iter()
+            .map(|unit| unit.replace("Hello", "Hallo"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&fs::read(root.path().join("de.json")).unwrap())
+                .unwrap(),
+            expected
+        );
+        let requests = provider.requests.lock().unwrap();
+        let batches = requests
+            .iter()
+            .map(|request| {
+                serde_json::from_str::<Vec<String>>(
+                    request["messages"][1]["content"].as_str().unwrap(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [40, 40, 5, 20, 20, 10, 10]
+        );
+        for (batch, range) in
+            batches
+                .iter()
+                .zip([0..40, 40..80, 80..85, 0..20, 20..40, 0..10, 10..20])
+        {
+            assert_eq!(batch, &source[range]);
+        }
+        drop(requests);
+        let calls = provider.count();
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(provider.count(), calls);
+        // Request sizing is not part of unit identity or translation memory.
+        fs::remove_file(root.path().join("de.json")).unwrap();
+        fs::remove_file(root.path().join(".10n/source.json/de.lock")).unwrap();
+        assert_eq!(
+            success(run(root.path(), Some(&provider), &["translate"]))["cached_units"],
+            85
+        );
+        assert_eq!(provider.count(), calls);
+    }
+}
+
+#[test]
+fn incomplete_retry_budget_is_bounded_and_failed_drafts_remain_reusable() {
+    for (count, retries, reason, sizes) in [
+        (45usize, 2, json!(null), vec![40, 5, 20, 20, 10, 10, 10, 10]),
+        (45, 0, json!(null), vec![40, 5]),
+        (1, 2, json!(null), vec![1, 1, 1]),
+        (45, 2, json!("content_filter"), vec![40, 5, 40, 40]),
+        // A completed but malformed array is not an incomplete completion.
+        (45, 2, json!("stop"), vec![40, 5, 40, 40]),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(root.path(), "L10N.md", &format!("---\nsources: {{'source.json': 'de.json'}}\ntargets: [de]\nretries: {retries}\n---\n"));
+        let source = (0..count)
+            .map(|i| format!("Hello {i} {{name}}"))
+            .collect::<Vec<_>>();
+        write(
+            root.path(),
+            "source.json",
+            &serde_json::to_string(&source).unwrap(),
+        );
+        write(root.path(), "de.json", "previous output\n");
+        let failing = Arc::new(AtomicBool::new(true));
+        let fail = failing.clone();
+        let provider = Provider::with_response(move |units, index| {
+            if fail.load(Ordering::Relaxed) && units[0] != "Hello 40 {name}" {
+                return json!({"choices": [{"finish_reason": reason, "message": {"content": "[]"}}]});
+            }
+            json!({"choices": [{"finish_reason": "stop", "message": {"content": serde_json::to_string(&german(units, index)).unwrap()}}]})
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        assert!(!result.status.success());
+        assert_eq!(
+            fs::read_to_string(root.path().join("de.json")).unwrap(),
+            "previous output\n"
+        );
+        assert!(!root.path().join(".10n/source.json/de.lock").exists());
+        assert!(!root.path().join(".l10n/cache").exists());
+        assert_eq!(
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| serde_json::from_str::<Vec<String>>(
+                    request["messages"][1]["content"].as_str().unwrap()
+                )
+                .unwrap()
+                .len())
+                .collect::<Vec<_>>(),
+            sizes
+        );
+        if count > 40 {
+            let draft = fs::read_dir(root.path().join(".l10n/resume"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let staged: Vec<Option<String>> =
+                serde_json::from_slice(&fs::read(draft).unwrap()).unwrap();
+            assert!(staged[..40].iter().all(Option::is_none));
+            assert_eq!(
+                staged[40..],
+                source[40..]
+                    .iter()
+                    .map(|unit| Some(unit.replace("Hello", "Hallo")))
+                    .collect::<Vec<_>>()
+            );
+        }
+        failing.store(false, Ordering::Relaxed);
+        let before = provider.count();
+        let summary = success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(summary["resumed_units"], count.saturating_sub(40));
+        assert_eq!(provider.count(), before + 1);
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&fs::read(root.path().join("de.json")).unwrap())
+                .unwrap(),
+            source
+                .iter()
+                .map(|unit| unit.replace("Hello", "Hallo"))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn retries_give_every_batch_its_initial_attempt_before_repairing_failures() {
     for incomplete in [false, true] {
         let root = TempDir::new().unwrap();

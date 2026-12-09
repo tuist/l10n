@@ -4,6 +4,17 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+#[derive(Debug)]
+pub struct IncompleteCompletion(String);
+
+impl std::fmt::Display for IncompleteCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IncompleteCompletion {}
+
 pub struct Provider {
     pub endpoint: String,
     client: Client,
@@ -150,14 +161,25 @@ impl Provider {
             Some(_) => "invalid type",
             None => "missing",
         };
-        ensure!(
-            finish_reason == "stop",
+        if finish_reason != "stop" {
+            let diagnostic = format!(
             "provider did not finish translation (finish_reason: {finish_reason}; choices: {}; text_present: {}; refusal_present: {}; error_present: {})",
             value["choices"].as_array().map_or_else(|| "missing or invalid".into(), |choices| choices.len().to_string()),
             value["choices"][0]["message"]["content"].as_str().is_some_and(|text| !text.is_empty()),
             !value["choices"][0]["message"]["refusal"].is_null(),
             !value["error"].is_null(),
-        );
+            );
+            if matches!(finish_reason, "null" | "missing" | "length")
+                && value["choices"]
+                    .as_array()
+                    .is_some_and(|choices| choices.len() == 1)
+                && value["choices"][0]["message"]["refusal"].is_null()
+                && value["error"].is_null()
+            {
+                return Err(IncompleteCompletion(diagnostic).into());
+            }
+            anyhow::bail!(diagnostic);
+        }
         let content = value["choices"][0]["message"]["content"]
             .as_str()
             .context("provider returned no text")?;

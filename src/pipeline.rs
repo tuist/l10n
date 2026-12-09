@@ -3,7 +3,7 @@ use crate::{
     config::{safe_path, Item},
     document::Document,
     locks::{self, Lock, ENGINE_VERSION},
-    provider::Provider,
+    provider::{IncompleteCompletion, Provider},
 };
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -238,7 +238,9 @@ pub fn translate(
         }
         let mut feedback = None;
         let mut accepted = None;
+        let mut batch_size = 40;
         for attempt in 0..=item.retries {
+            let mut retry_batch_size = batch_size;
             let result = (|| -> Result<String> {
                 let missing = translated
                     .iter()
@@ -250,7 +252,9 @@ pub fn translate(
                 while start < missing.len() {
                     let mut end = start;
                     let mut bytes = 0;
-                    while end < missing.len() && end - start < 40 && (bytes < 6000 || end == start)
+                    while end < missing.len()
+                        && end - start < batch_size
+                        && (bytes < 6000 || end == start)
                     {
                         bytes += doc.units[missing[end]].len();
                         end += 1;
@@ -288,6 +292,12 @@ pub fn translate(
                             }
                         }
                         Err(error) => {
+                            // Discard incomplete responses entirely. On the next
+                            // existing retry, halve the failed request's unit
+                            // count rather than repeating an identical batch.
+                            if error.is::<IncompleteCompletion>() {
+                                retry_batch_size = retry_batch_size.min(units.len().div_ceil(2));
+                            }
                             invalid.get_or_insert(error);
                         }
                     }
@@ -332,6 +342,13 @@ pub fn translate(
                     break;
                 }
                 Err(error) if attempt < item.retries => {
+                    if retry_batch_size < batch_size {
+                        eprintln!(
+                            "Reducing incomplete completion retry batch for {}: {} -> {} units",
+                            item.output, batch_size, retry_batch_size
+                        );
+                        batch_size = retry_batch_size;
+                    }
                     feedback = Some(format!("{error:#}"));
                     eprintln!(
                         "Retrying {} after validation/provider failure ({}/{}): {error:#}",
