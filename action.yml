@@ -100,16 +100,31 @@ runs:
           echo '.10n/**/*.lock'
           echo "$delimiter"
         } >> "$GITHUB_OUTPUT"
+    # hashFiles in a step condition can fail after cancellation, and a template
+    # error aborts every later step. Check in a shell that cannot fail instead.
+    # Never save an empty directory: it would shadow older memory on restore.
+    - name: Find translation memory to save
+      id: saved
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        for kind in memory:cache drafts:resume; do
+          found=false
+          if [[ -n "$(find ".l10n/${kind#*:}" -maxdepth 1 -name '*.json' -type f -print -quit 2>/dev/null || true)" ]]; then
+            found=true
+          fi
+          echo "${kind%%:*}=$found" >> "$GITHUB_OUTPUT"
+        done
     # Keep completed, validated pieces even if a later source fails translation.
     - name: Save translation memory
-      if: ${{ always() && steps.memory.outputs.cache-primary-key != '' && hashFiles('.l10n/cache/*.json') != '' }}
+      if: ${{ always() && steps.memory.outputs.cache-primary-key != '' && steps.saved.outputs.memory == 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: .l10n/cache
         key: ${{ steps.memory.outputs.cache-primary-key }}
     # Drafts are not accepted memory; a successor must revalidate the whole file.
     - name: Save unfinished translation drafts
-      if: ${{ always() && steps.drafts.outputs.cache-primary-key != '' && hashFiles('.l10n/resume/*.json') != '' }}
+      if: ${{ always() && steps.drafts.outputs.cache-primary-key != '' && steps.saved.outputs.drafts == 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: .l10n/resume

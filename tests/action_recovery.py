@@ -469,6 +469,65 @@ class RecoveryTest(unittest.TestCase):
                         self.release.set()
                         shutil.rmtree(checkout)
 
+    def test_cache_save_checks_tolerate_cancelled_writers(self):
+        # A template error in a step condition aborts every later step, so the
+        # save conditions must not evaluate hashFiles over a racing workspace.
+        action = (REPO / "action.yml").read_text()
+        self.assertNotIn("hashFiles(", action)
+        for kind, path in (("memory", ".l10n/cache"), ("drafts", ".l10n/resume")):
+            self.assertIn(f"steps.saved.outputs.{kind} == 'true'", action)
+            self.assertIn(f"path: {path}\n", action)
+        script = self.action_step("Find translation memory to save")
+        checkout = self.fresh_checkout()
+        output = self.root / "saved-output"
+
+        def check():
+            output.write_text("")
+            self.command(checkout, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script,
+                         env=dict(self.env, GITHUB_OUTPUT=str(output)))
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        cache, resume = checkout / ".l10n/cache", checkout / ".l10n/resume"
+        self.assertEqual(check(), {"memory": "false", "drafts": "false"})
+        cache.mkdir(parents=True)
+        resume.mkdir()
+        (cache / "partial.json.tmp").write_text("{")
+        (resume / "nested").mkdir()
+        (resume / "nested/draft.json").write_text("[]")
+        self.assertEqual(check(), {"memory": "false", "drafts": "false"})
+        (resume / "draft.json").write_text("[]")
+        self.assertEqual(check(), {"memory": "false", "drafts": "true"})
+        # Each kind is independent: an unreadable memory directory saves drafts.
+        cache.chmod(0)
+        try:
+            self.assertEqual(check()["drafts"], "true")
+        finally:
+            cache.chmod(0o755)
+
+        # Files appear, are renamed, and vanish throughout the check, as when a
+        # cancelled CLI's workers unwind. Every check must still succeed.
+        stop = threading.Event()
+
+        def churn():
+            index = 0
+            while not stop.is_set():
+                temporary = cache / f"{index}.tmp"
+                temporary.write_text('"Hallo"')
+                temporary.rename(cache / f"{index}.json")
+                (cache / f"{index}.json").unlink()
+                index += 1
+
+        writer = threading.Thread(target=churn)
+        writer.start()
+        try:
+            for _ in range(50):
+                self.assertIn(check()["memory"], ("true", "false"))
+        finally:
+            stop.set()
+            writer.join()
+        (cache / "kept.json").write_text('"Hallo"')
+        self.assertEqual(check(), {"memory": "true", "drafts": "true"})
+
     def test_action_collects_only_routed_paths_after_success_and_retirement(self):
         checkout = self.fresh_checkout()
         (checkout / ".l10n").mkdir()
