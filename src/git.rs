@@ -121,8 +121,21 @@ pub fn failure(output: &Output) -> (String, bool) {
             return (reason.into(), retry);
         }
     }
+    let curl = Regex::new(r"\brpc failed;\s*curl ([0-9]{1,3})\b").unwrap();
+    if let Some(captures) = curl.captures(&diagnostic) {
+        let code: u16 = captures[1].parse().unwrap();
+        return (
+            format!("Git transport error (curl {code})"),
+            matches!(code, 5 | 6 | 7 | 16 | 18 | 28 | 52 | 55 | 56 | 92),
+        );
+    }
     (
-        format!("unclassified Git rejection (exit {})", output.status),
+        format!(
+            "unclassified Git rejection ({}; stdout: {} bytes; stderr: {} bytes)",
+            output.status,
+            output.stdout.len(),
+            output.stderr.len()
+        ),
         false,
     )
 }

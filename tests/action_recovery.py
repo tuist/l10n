@@ -613,6 +613,52 @@ class RecoveryTest(unittest.TestCase):
                     self.assertEqual(restored, record)
                     self.assertEqual(self.command(checkout, "git", "rev-list", "--count", head).stdout.strip(), "1")
 
+    def test_checkpoint_transport_codes_and_unknown_failures_are_private(self):
+        record = {
+            "lock": json.loads(self.lock),
+            "output": self.source.replace("Hello", "Hallo"),
+            "units": {p.stem: json.loads(p.read_text()) for p in (self.work / ".l10n/cache").glob("*.json")},
+        }
+        checkout = self.fresh_checkout()
+        hooks = checkout / ".git/hooks"
+        hook = hooks / "pre-push"
+        self.command(checkout, "git", "config", "core.hooksPath", str(hooks))
+        for index, (diagnostic, expected, attempts_expected, succeeds) in enumerate((
+            ("RPC failed; curl 60 SSL certificate problem", "Git transport error (curl 60)", 1, False),
+            ("unknown private rejection", "unclassified Git rejection (exit status: 1;", 1, False),
+            ("RPC failed; curl 52 Empty reply from server", "Git transport error (curl 52)", 5, False),
+            ("RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly: INTERNAL_ERROR", "Git transport error (curl 92)", 2, True),
+        )):
+            with self.subTest(diagnostic=diagnostic):
+                attempts = self.root / f"transport-attempts-{index}"
+                hook.write_text(
+                    "#!/usr/bin/env python3\nimport pathlib, sys\n"
+                    f"path = pathlib.Path({str(attempts)!r})\n"
+                    "count = int(path.read_text()) + 1 if path.exists() else 1\n"
+                    "path.write_text(str(count))\n"
+                    f"if count <= {attempts_expected - int(succeeds)}:\n"
+                    f"    print({diagnostic!r} + '; https://user:fixture-secret@example.invalid/private', file=sys.stderr)\n"
+                    "    sys.exit(1)\n"
+                )
+                hook.chmod(0o755)
+                result = subprocess.run(CHECKPOINT, cwd=checkout, env=self.env,
+                                        input=json.dumps(record), text=True, capture_output=True)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(attempts.read_text(), str(attempts_expected))
+                for private in (diagnostic, "fixture-secret", "example.invalid", "user:"):
+                    self.assertNotIn(private, result.stderr)
+                if succeeds:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    head = self.command(checkout, "git", "rev-parse", "refs/l10n/checkpoints").stdout.strip()
+                    paths = self.command(checkout, "git", "ls-tree", "-r", "--name-only", head).stdout.splitlines()
+                    self.assertEqual(len(paths), 1)
+                    self.assertEqual(json.loads(self.command(checkout, "git", "show", f"{head}:{paths[0]}").stdout), record)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.command(checkout, "git", "ls-remote", "origin", "refs/heads/l10n/translations-checkpoints").stdout, "")
+                    if index == 1:
+                        self.assertRegex(result.stderr, r"stdout: \d+ bytes; stderr: \d+ bytes")
+
     def test_concurrent_checkpoints_append_without_clobbering_same_input(self):
         record = {
             "lock": json.loads(self.lock),
