@@ -47,6 +47,16 @@ runs:
         path: .l10n/cache
         key: l10n-units-v1-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: l10n-units-v1-${{ runner.os }}-${{ github.job }}-
+    # Saved memory is one archive (see Pack translation memory); older caches
+    # restore as per-file JSON and need no unpacking.
+    - name: Unpack translation memory
+      shell: bash
+      run: |
+        archive=.l10n/cache/l10n-memory.tar
+        if [[ -f "$archive" ]]; then
+          tar -xf "$archive" -C .l10n/cache
+          rm "$archive"
+        fi
     - name: Restore unfinished translation drafts
       id: drafts
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -115,9 +125,22 @@ runs:
           fi
           echo "${kind%%:*}=$found" >> "$GITHUB_OUTPUT"
         done
+    # actions/cache overflows its stack listing ~130k files in one directory,
+    # and memory has one file per unit. Save one archive at the same path, so
+    # the cache version and restore keys still match older per-file caches.
+    - name: Pack translation memory
+      id: pack
+      if: ${{ always() && steps.saved.outputs.memory == 'true' }}
+      shell: bash
+      run: |
+        archive="$(mktemp)"
+        (cd .l10n/cache && find . -maxdepth 1 -name '*.json' -type f -print0 | tar --null -cf "$archive" -T -)
+        mv .l10n/cache .l10n/cache-unpacked
+        mkdir .l10n/cache
+        mv "$archive" .l10n/cache/l10n-memory.tar
     # Keep completed, validated pieces even if a later source fails translation.
     - name: Save translation memory
-      if: ${{ always() && steps.memory.outputs.cache-primary-key != '' && steps.saved.outputs.memory == 'true' }}
+      if: ${{ always() && steps.memory.outputs.cache-primary-key != '' && steps.pack.outcome == 'success' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: .l10n/cache

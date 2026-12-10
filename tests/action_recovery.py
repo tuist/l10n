@@ -528,6 +528,46 @@ class RecoveryTest(unittest.TestCase):
         (cache / "kept.json").write_text('"Hallo"')
         self.assertEqual(check(), {"memory": "true", "drafts": "true"})
 
+    def test_large_memory_saves_as_one_archive_and_restores_old_layouts(self):
+        # actions/cache save overflowed its stack listing ~127k memory files.
+        checkout = self.fresh_checkout()
+        cache = checkout / ".l10n/cache"
+        cache.mkdir(parents=True)
+        memory = {f"{index:064x}.json": json.dumps(f"Hallo {index}").encode() for index in range(130_001)}
+        for name, value in memory.items():
+            (cache / name).write_bytes(value)
+        (cache / "partial.json.tmp").write_text("{")
+        output = self.root / "step-output"
+        env = dict(self.env, GITHUB_OUTPUT=str(output))
+
+        def step(directory, name):
+            self.command(directory, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                         self.action_step(name), env=env)
+
+        step(checkout, "Find translation memory to save")
+        self.assertIn("memory=true", output.read_text())
+        step(checkout, "Pack translation memory")
+        # The saved path stays .l10n/cache, so the cache version is unchanged.
+        self.assertEqual([p.name for p in cache.iterdir()], ["l10n-memory.tar"])
+
+        restored = self.root / "restored"
+        (restored / ".l10n").mkdir(parents=True)
+        shutil.copytree(cache, restored / ".l10n/cache")
+        step(restored, "Unpack translation memory")
+        self.assertEqual(memory, {p.name: p.read_bytes() for p in (restored / ".l10n/cache").iterdir()})
+
+        # Caches saved by earlier versions restore as per-file JSON unchanged,
+        # and a cache miss leaves no directory to unpack.
+        legacy = self.root / "legacy"
+        (legacy / ".l10n/cache").mkdir(parents=True)
+        (legacy / ".l10n/cache/a.json").write_text('"Hallo"')
+        step(legacy, "Unpack translation memory")
+        self.assertEqual([p.name for p in (legacy / ".l10n/cache").iterdir()], ["a.json"])
+        empty = self.root / "empty"
+        empty.mkdir()
+        step(empty, "Unpack translation memory")
+        self.assertFalse((empty / ".l10n").exists())
+
     def test_action_collects_only_routed_paths_after_success_and_retirement(self):
         checkout = self.fresh_checkout()
         (checkout / ".l10n").mkdir()
