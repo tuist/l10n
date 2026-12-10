@@ -1050,10 +1050,13 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     let tokens = |text: &str| {
         let mut matches = Vec::new();
         for token in re.find_iter(text) {
-            // A numeric percentage followed by a word ("50% of", "50 % del")
-            // is prose, not a space-flag conversion at the start of that word.
+            // A numeric percentage followed by a word ("50% of", "25% headroom")
+            // is prose, not a space-flag conversion, even with a length modifier.
             if token.as_str().starts_with("% ")
-                && token.as_str()[1..].trim_start_matches(' ').len() == 1
+                && token.as_str()[1..]
+                    .trim_start_matches(' ')
+                    .bytes()
+                    .all(|c| c.is_ascii_alphabetic())
                 && text[..token.start()]
                     .trim_end_matches([' ', '\t'])
                     .chars()
@@ -1072,8 +1075,8 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     };
     let expected = tokens(source);
     let mut actual = tokens(output);
-    // A one-letter word after a percentage ("90% a menos") also looks like
-    // printf. Only disambiguate values already used as prose in the source.
+    // A whole word after a percentage ("90% a menos", "25% la capacidad") also
+    // looks like printf. Only disambiguate values used as prose in the source.
     // If that value also occurs inside a protected token, keep it ambiguous:
     // prose must never stand in for a missing printf argument, code, or URL.
     let percentages = Regex::new(r"([0-9]+(?:[.,][0-9]+)?)[ \t]*%")?;
@@ -1096,7 +1099,10 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
         actual.retain(|(range, token)| {
             !(range.start == percent
                 && token.starts_with("% ")
-                && token[1..].trim_start_matches(' ').len() == 1)
+                && token[1..]
+                    .trim_start_matches(' ')
+                    .bytes()
+                    .all(|c| c.is_ascii_alphabetic()))
         });
     }
     let counts = |tokens: Vec<(Range<usize>, String)>| {

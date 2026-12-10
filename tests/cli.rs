@@ -2185,12 +2185,53 @@ fn markdown_url_delimiters_preserve_literal_syntax_and_legacy_recovery() {
 }
 
 #[test]
-fn prose_percentage_before_a_single_letter_preserves_printf_tokens() {
+fn prose_percentage_words_preserve_printf_tokens() {
     // Captured Spanish completion from the public coverage guide, replayed offline.
     let source = "It fails the run with exit status 3 when the total falls below the threshold, which is 90% unless you set one:";
     let translated = "Falla la ejecución con estado de salida 3 cuando el total cae por debajo del umbral, que es del 90% a menos que configures uno:";
+    // Exact unit 17 of Tuist's runners guide at b4c6e207. Constructed responses
+    // isolate the percentage phrase; failed hosted response bodies were not retained.
+    let concurrency = "Air accounts have fixed concurrency limits: two standard macOS jobs (16 vCPU / 48 GB) and 16 vCPU / 64 GB on Linux. Pro and Enterprise accounts start at six standard macOS jobs (48 vCPU / 144 GB) and 64 vCPU / 128 GB on Linux, and Tuist automatically adds headroom based on recurring usage and recent queued work that cannot fit alongside active runners. While a limit is low (up to twelve standard macOS jobs, or 128 vCPU / 512 GB on Linux), it can grow as often as once an hour, with room for the most work your account ran or queued at once in the past hour plus 25% headroom. Above that, it grows at most once a day and by at most 50% at a time, up to a safety ceiling, so a sudden burst does not grant unlimited concurrency. Automatic adjustments only increase limits: existing grants and contractual minimum capacity are preserved. A higher account limit does not guarantee immediately available machines.";
     for (input, output, valid) in [
         (source.to_owned(), translated.to_owned(), true),
+        (
+            concurrency.into(),
+            concurrency.replace("25% headroom", "25% de margen"),
+            true,
+        ),
+        (
+            concurrency.into(),
+            concurrency.replace("25% headroom", "25%の余裕"),
+            true,
+        ),
+        (
+            "Budget: 25% headroom, 50% lower, 75% harder.".into(),
+            "Presupuesto: 25% de margen, 50% menos, 75% más difícil.".into(),
+            true,
+        ),
+        (
+            "Budget: 25% headroom.".into(),
+            "Presupuesto: 25% la capacidad.".into(),
+            true,
+        ),
+        (
+            "Formats: 25% hd 50% ld 75% lld %2$hd %.2lf % 4dunits.".into(),
+            "Formatos: 25% hd 50% ld 75% lld %2$hd %.2lf % 4dunits.".into(),
+            true,
+        ),
+        ("Format: 25% hd".into(), "Formato: 25% d".into(), false),
+        ("Format: 50% ld".into(), "Formato: 50% d".into(), false),
+        ("Format: 75% lld".into(), "Formato: 75% ld".into(), false),
+        (
+            "Budget: 25% headroom. Format: 25% hd".into(),
+            "Presupuesto: 25% de margen.".into(),
+            false,
+        ),
+        (
+            "Budget: 25% headroom. Format: 25% 4dunits".into(),
+            "Presupuesto: 25% de margen.".into(),
+            false,
+        ),
         (
             "Threshold: 90%.".into(),
             "Umbral: 90% a menos.".into(),
