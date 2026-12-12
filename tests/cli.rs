@@ -2929,7 +2929,6 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
         "msgid_plural",
         "plural-token",
         "plural-count",
-        "header",
         "comment",
         "tcomment",
         "occurrences",
@@ -2952,9 +2951,6 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
                     }
                     "plural-count" if entry.msgid_plural.is_some() => {
                         entry.msgstr_plural.pop();
-                    }
-                    "header" if entry.msgid_plural.is_some() => {
-                        catalog.metadata.insert("Language".into(), "fr".into());
                     }
                     "comment" => entry.comment = Some("diagnostic-private-value".into()),
                     "tcomment" => entry.tcomment = Some("diagnostic-private-value".into()),
@@ -3061,5 +3057,111 @@ fn gettext_empty_and_header_only_catalogs_translate_and_reuse_target_metadata() 
             1
         );
         assert_eq!(provider.count(), 1);
+    }
+}
+
+#[test]
+fn gettext_units_use_target_plural_forms_and_interpolated_percentages() {
+    // Exact Tuist dashboard.pot entries whose units never converged: its header
+    // has no Plural-Forms, and %{peak}% read as a printf conversion.
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/ops_account_live.ex:1269
+#, elixir-autogen, elixir-format
+msgid "Kura disk claim lowered to %{claim}. %{count} running instance keeps its cache and evicts down to the new budget."
+msgid_plural "Kura disk claim lowered to %{claim}. %{count} running instances keep their caches and evict down to the new budget."
+msgstr[0] ""
+msgstr[1] ""
+
+#: lib/tuist_web/live/ops_account_live.ex:1284
+#, elixir-autogen, elixir-format
+msgid "Kura disk claim raised to %{claim}. Up to %{count} running instance rebuilds its volumes, one replica at a time behind the standby that keeps serving."
+msgid_plural "Kura disk claim raised to %{claim}. Up to %{count} running instances rebuild their volumes, one replica at a time behind the standby that keeps serving."
+msgstr[0] ""
+msgstr[1] ""
+
+#: lib/tuist_web/live/ops_account_live.ex:1047
+#, elixir-autogen, elixir-format
+msgid "The cache in %{region} has not filled past %{peak}% of the disk it reserves, and has discarded nothing."
+msgstr ""
+"#;
+    let header = |locale: &str, forms: &str| {
+        format!("msgid \"\"\nmsgstr \"Language: {locale}\\nPlural-Forms: {forms}\\n\"\n")
+    };
+    let arabic = "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);";
+    // (locale, existing Plural-Forms, returned plural forms, mutation, accepted)
+    for (locale, forms, count, mutate, valid) in [
+        ("es", "nplurals=2; plural=(n != 1);", 2, "", true),
+        ("ar", arabic, 6, "", true),
+        ("ar", arabic, 2, "", false),
+        ("es", "nplurals=2; plural=(n != 1);", 2, "%{claim}", false),
+        ("es", "nplurals=2; plural=(n != 1);", 2, "%{peak}", false),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            &format!("---\nsources: {{'dashboard.pot': '{locale}.po'}}\ntargets: [{locale}]\nretries: 0\n---\n"),
+        );
+        write(root.path(), "dashboard.pot", pot);
+        let existing = header(locale, forms);
+        write(root.path(), &format!("{locale}.po"), &existing);
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    // Models return headers without the target plural rules, or
+                    // with another language. The target catalog's header wins.
+                    catalog.metadata.clear();
+                    catalog.metadata.insert("Language".into(), "fr".into());
+                    for entry in &mut catalog.entries {
+                        let translate = |s: &str| {
+                            s.replace("Kura disk claim", "Reclamo de disco de Kura")
+                                .replace("%{peak}% of the disk", "%{peak} % del disco")
+                                .replace(mutate, "")
+                        };
+                        if let Some(plural) = entry.msgid_plural.clone() {
+                            entry.msgstr_plural = (0..count)
+                                .map(|i| translate(if i == 0 { &entry.msgid } else { &plural }))
+                                .collect();
+                        } else if !entry.msgid.is_empty() {
+                            entry.msgstr = Some(translate(&entry.msgid));
+                        }
+                    }
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let output = fs::read_to_string(root.path().join(format!("{locale}.po"))).unwrap();
+        if valid {
+            success(result);
+            let catalog = rspolib::pofile(output.as_str()).unwrap();
+            assert_eq!(catalog.metadata["Plural-Forms"], forms);
+            assert_eq!(catalog.metadata["Language"], locale);
+            assert_eq!(catalog.entries[0].msgstr_plural.len(), count);
+            assert!(catalog.entries[2]
+                .msgstr
+                .as_deref()
+                .unwrap()
+                .contains("%{peak} % del disco"));
+            // An unchanged rerun reuses the validated catalog without inference.
+            let calls = provider.count();
+            success(run(root.path(), Some(&provider), &["translate"]));
+            assert_eq!(provider.count(), calls);
+        } else {
+            assert!(
+                !result.status.success(),
+                "accepted {locale} {count} {mutate}"
+            );
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("protected tokens") || stderr.contains("plural count mismatch"),
+                "{stderr}"
+            );
+            assert_eq!(output, existing);
+        }
     }
 }

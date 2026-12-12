@@ -25,6 +25,9 @@ pub struct Document {
     format: String,
     original: String,
     legacy_ranges: Option<Vec<Range<usize>>>,
+    // Language and plural rules of the existing target catalog. Models often
+    // omit or vary them per unit, which must not block valid translations.
+    po_header: Vec<(String, String)>,
 }
 
 impl Document {
@@ -273,6 +276,7 @@ impl Document {
             format,
             original: source.into(),
             legacy_ranges,
+            po_header: Vec::new(),
         })
     }
 
@@ -336,7 +340,34 @@ impl Document {
         }
     }
 
+    /// Use the existing target catalog's Language and Plural-Forms for every unit.
+    pub fn pin_po_header(&mut self, output: &str) {
+        if !matches!(self.content, Content::Po { .. }) {
+            return;
+        }
+        if let Ok(previous) = rspolib::pofile(output) {
+            self.po_header = ["Language", "Plural-Forms"]
+                .into_iter()
+                .filter_map(|key| Some((key.to_owned(), previous.metadata.get(key)?.clone())))
+                .collect();
+        }
+    }
+
+    fn pinned_po(&self, output: &str) -> String {
+        match rspolib::pofile(output) {
+            Ok(mut catalog) if !self.po_header.is_empty() => {
+                catalog.metadata.extend(self.po_header.iter().cloned());
+                po_string(&catalog)
+            }
+            // Unparseable output stays as is and fails validation.
+            _ => output.to_owned(),
+        }
+    }
+
     pub fn restore_completion(&self, index: usize, output: &str, repair: bool) -> Result<String> {
+        if matches!(self.content, Content::Po { .. }) {
+            return Ok(self.pinned_po(output));
+        }
         if repair && matches!(self.format.as_str(), "md" | "markdown") {
             let text = delimit_urls(&self.units[index])?;
             let (shielded, codes) = shield_inline_code(&text, index);
@@ -358,7 +389,7 @@ impl Document {
     pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {
         let source = &self.units[index];
         if matches!(self.content, Content::Po { .. }) {
-            validate_po(source, output)
+            validate_po(source, &self.pinned_po(output))
         } else {
             validate_tokens(source, output).and_then(|()| {
                 if matches!(self.format.as_str(), "md" | "markdown") {
@@ -437,7 +468,7 @@ impl Document {
                 let mut catalog = catalog.as_ref().clone();
                 for (position, translation) in translations.iter().enumerate() {
                     self.validate_unit(position, translation)?;
-                    let subset = rspolib::pofile(translation.as_str())?;
+                    let subset = rspolib::pofile(self.pinned_po(translation).as_str())?;
                     if position == 0 && !reuse_header {
                         // Choose one translated header, never a last-response-wins merge.
                         catalog.metadata = subset.metadata.clone();
@@ -952,7 +983,8 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
             let count = nplurals.context("plural catalog requires a Plural-Forms header")?;
             ensure!(
                 count > 0 && entry.msgstr_plural.len() == count,
-                "gettext plural count mismatch"
+                "gettext plural count mismatch: Plural-Forms requires {count} msgstr[] forms, got {}",
+                entry.msgstr_plural.len()
             );
             for (index, value) in entry.msgstr_plural.iter().enumerate() {
                 validate_tokens(if index == 0 { &entry.msgid } else { plural }, value)?;
@@ -1047,21 +1079,24 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
         "nonempty source translated to empty text"
     );
     let re = Regex::new(PROTECTED_TOKENS)?;
+    let interpolation = Regex::new(r"%\{[^{}\n]+\}$")?;
     let tokens = |text: &str| {
         let mut matches = Vec::new();
         for token in re.find_iter(text) {
-            // A numeric percentage followed by a word ("50% of", "25% headroom")
-            // is prose, not a space-flag conversion, even with a length modifier.
+            // A percentage followed by a word ("50% of", "25% headroom",
+            // "%{peak}% of") is prose, not a space-flag conversion, even with a
+            // length modifier. The value is a number or an interpolation.
+            let value = text[..token.start()].trim_end_matches([' ', '\t']);
             if token.as_str().starts_with("% ")
                 && token.as_str()[1..]
                     .trim_start_matches(' ')
                     .bytes()
                     .all(|c| c.is_ascii_alphabetic())
-                && text[..token.start()]
-                    .trim_end_matches([' ', '\t'])
+                && (value
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_digit())
+                    || interpolation.is_match(value))
                 && text[token.end()..]
                     .chars()
                     .next()
