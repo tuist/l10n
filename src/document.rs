@@ -965,10 +965,13 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
             );
         }
     }
-    let nplurals = target
+    let forms = target
         .metadata
         .get("Plural-Forms")
-        .and_then(|s| Regex::new(r"nplurals\s*=\s*(\d+)").unwrap().captures(s))
+        .map_or("", String::as_str);
+    let nplurals = Regex::new(r"nplurals\s*=\s*(\d+)")
+        .unwrap()
+        .captures(forms)
         .and_then(|c| c[1].parse::<usize>().ok());
     for entry in target
         .entries
@@ -986,8 +989,16 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
                 "gettext plural count mismatch: Plural-Forms requires {count} msgstr[] forms, got {}",
                 entry.msgstr_plural.len()
             );
+            let singles = plural_singles(forms, count);
             for (index, value) in entry.msgstr_plural.iter().enumerate() {
-                validate_tokens(if index == 0 { &entry.msgid } else { plural }, value)?;
+                let source = if index == 0 { &entry.msgid } else { plural };
+                // Like msgfmt -c, a form selected for exactly one n ("one",
+                // Arabic "zero" and "two") may omit the count, and only it.
+                if singles[index] && !value.contains("%{count}") {
+                    validate_tokens(&source.replace("%{count}", ""), value)?;
+                } else {
+                    validate_tokens(source, value)?;
+                }
             }
         } else {
             validate_tokens(
@@ -999,7 +1010,133 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
     Ok(())
 }
 
-const PROTECTED_TOKENS: &str = r"\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22]+|`+[^`\n]+`+";
+// Which plural forms the header's C expression selects for exactly one n.
+// An unparseable expression marks none, keeping every count required.
+fn plural_singles(forms: &str, count: usize) -> Vec<bool> {
+    let mut hits = vec![0usize; count];
+    let Some((_, expression)) = forms.split_once("plural=") else {
+        return vec![false; count];
+    };
+    let expression = expression.split(';').next().unwrap_or_default();
+    for n in 0..1000 {
+        let mut parser = PluralExpression {
+            text: expression.as_bytes(),
+            position: 0,
+            n,
+        };
+        match parser.ternary() {
+            Some(index) if parser.finished() && (index as usize) < count => {
+                hits[index as usize] += 1
+            }
+            _ => return vec![false; count],
+        }
+    }
+    hits.into_iter().map(|hits| hits == 1).collect()
+}
+
+struct PluralExpression<'a> {
+    text: &'a [u8],
+    position: usize,
+    n: u64,
+}
+
+impl PluralExpression<'_> {
+    fn eat(&mut self, token: &str) -> bool {
+        while self
+            .text
+            .get(self.position)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.position += 1;
+        }
+        let found = self.text[self.position..].starts_with(token.as_bytes());
+        if found {
+            self.position += token.len();
+        }
+        found
+    }
+
+    fn finished(&mut self) -> bool {
+        self.eat("") && self.position == self.text.len()
+    }
+
+    fn ternary(&mut self) -> Option<u64> {
+        let condition = self.binary(0)?;
+        if !self.eat("?") {
+            return Some(condition);
+        }
+        let then = self.ternary()?;
+        if !self.eat(":") {
+            return None;
+        }
+        let otherwise = self.ternary()?;
+        Some(if condition != 0 { then } else { otherwise })
+    }
+
+    fn binary(&mut self, level: usize) -> Option<u64> {
+        const LEVELS: [&[&str]; 6] = [
+            &["||"],
+            &["&&"],
+            &["==", "!="],
+            &["<=", ">=", "<", ">"],
+            &["+", "-"],
+            &["*", "/", "%"],
+        ];
+        if level == LEVELS.len() {
+            return self.unary();
+        }
+        let mut left = self.binary(level + 1)?;
+        'operators: loop {
+            for operator in LEVELS[level] {
+                if self.eat(operator) {
+                    let right = self.binary(level + 1)?;
+                    left = match *operator {
+                        "||" => u64::from(left != 0 || right != 0),
+                        "&&" => u64::from(left != 0 && right != 0),
+                        "==" => u64::from(left == right),
+                        "!=" => u64::from(left != right),
+                        "<=" => u64::from(left <= right),
+                        ">=" => u64::from(left >= right),
+                        "<" => u64::from(left < right),
+                        ">" => u64::from(left > right),
+                        "+" => left.checked_add(right)?,
+                        "-" => left.checked_sub(right)?,
+                        "*" => left.checked_mul(right)?,
+                        "/" => left.checked_div(right)?,
+                        _ => left.checked_rem(right)?,
+                    };
+                    continue 'operators;
+                }
+            }
+            return Some(left);
+        }
+    }
+
+    fn unary(&mut self) -> Option<u64> {
+        if self.eat("!") {
+            return Some(u64::from(self.unary()? == 0));
+        }
+        if self.eat("(") {
+            let value = self.ternary()?;
+            return self.eat(")").then_some(value);
+        }
+        if self.eat("n") {
+            return Some(self.n);
+        }
+        let start = self.position;
+        while self.text.get(self.position).is_some_and(u8::is_ascii_digit) {
+            self.position += 1;
+        }
+        std::str::from_utf8(&self.text[start..self.position])
+            .ok()?
+            .parse()
+            .ok()
+    }
+}
+
+// "%%" is a literal percent escape, never the start of a conversion such as
+// "% o" in "%{share}%% of"; translations must keep it.
+const PROTECTED_TOKENS: &str = r"%%|\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22]+|`+[^`\n]+`+";
 
 fn shield_inline_code(source: &str, index: usize) -> (String, Vec<(String, String)>) {
     let mut prefix = format!("{{L10N_CODE_{index}_");

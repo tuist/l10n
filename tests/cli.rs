@@ -3165,3 +3165,125 @@ msgstr ""
         }
     }
 }
+
+#[test]
+fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
+    // Exact Tuist dashboard.pot entries 366 and 448 at 1b3d879d.
+    let pots = [
+        "#, elixir-autogen, elixir-format\nmsgid \"Kura disk claim lowered to %{claim}. %{count} running instance keeps its cache and evicts down to the new budget.\"\nmsgid_plural \"Kura disk claim lowered to %{claim}. %{count} running instances keep their caches and evict down to the new budget.\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n",
+        "#, elixir-autogen, elixir-format\nmsgid \"%{share}%% of runs over %{days} days\"\nmsgstr \"\"\n",
+    ];
+    let arabic = "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);";
+    let spanish = "nplurals=2; plural=(n != 1);";
+    let counted = "خفّضت مطالبة قرص Kura إلى %{claim}. تحتفظ %{count} مشغّلات بذواكرها المؤقتة.";
+    let uncounted = "خفّضت مطالبة قرص Kura إلى %{claim}. تحتفظ المشغّلة بذاكرتها المؤقتة.";
+    let arabic_forms = |omitted: &[usize]| {
+        (0..6)
+            .map(|i| {
+                if omitted.contains(&i) {
+                    uncounted
+                } else {
+                    counted
+                }
+                .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let one = "Reclamo de disco de Kura reducido a %{claim}. La instancia en ejecución conserva su caché.";
+    let other =
+        "Reclamo de disco de Kura reducido a %{claim}. %{count} instancias conservan sus cachés.";
+    for (locale, forms, pot, msgstrs, valid) in [
+        // zero, one and two each cover exactly one n and may omit %{count}.
+        ("ar", arabic, 0, arabic_forms(&[0, 1, 2]), true),
+        ("ar", arabic, 0, arabic_forms(&[3]), false),
+        ("ar", arabic, 0, arabic_forms(&[5]), false),
+        (
+            "ar",
+            arabic,
+            0,
+            {
+                let mut forms = arabic_forms(&[]);
+                forms[1] = "خفّضت مطالبة قرص Kura. تحتفظ المشغّلة بذاكرتها المؤقتة.".into();
+                forms
+            },
+            false,
+        ),
+        ("es", spanish, 0, vec![one.into(), other.into()], true),
+        ("es", spanish, 0, vec![other.into(), one.into()], false),
+        // The reviewed es and ar translations of entry 448.
+        (
+            "es",
+            spanish,
+            1,
+            vec!["%{share}%% de ejecuciones en los últimos %{days} días".into()],
+            true,
+        ),
+        (
+            "ar",
+            arabic,
+            1,
+            vec!["%{share}%% من عمليات التشغيل خلال %{days} أيام".into()],
+            true,
+        ),
+        (
+            "es",
+            spanish,
+            1,
+            vec!["%{share}% de ejecuciones en los últimos %{days} días".into()],
+            false,
+        ),
+        (
+            "es",
+            spanish,
+            1,
+            vec!["%{share}%% de ejecuciones recientes".into()],
+            false,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            &format!("---\nsources: {{'dashboard.pot': '{locale}.po'}}\ntargets: [{locale}]\nretries: 0\n---\n"),
+        );
+        write(
+            root.path(),
+            "dashboard.pot",
+            &format!("msgid \"\"\nmsgstr \"\"\n\n{}", pots[pot]),
+        );
+        let existing =
+            format!("msgid \"\"\nmsgstr \"Language: {locale}\\nPlural-Forms: {forms}\\n\"\n");
+        write(root.path(), &format!("{locale}.po"), &existing);
+        let expected = msgstrs.clone();
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    let entry = &mut catalog.entries[0];
+                    if entry.msgid_plural.is_some() {
+                        entry.msgstr_plural = msgstrs.clone();
+                    } else {
+                        entry.msgstr = Some(msgstrs[0].clone());
+                    }
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let output = fs::read_to_string(root.path().join(format!("{locale}.po"))).unwrap();
+        if valid {
+            success(result);
+            let entry = rspolib::pofile(output.as_str()).unwrap().entries[0].clone();
+            if pot == 0 {
+                assert_eq!(entry.msgstr_plural, expected);
+            } else {
+                assert_eq!(entry.msgstr.unwrap(), expected[0]);
+            }
+        } else {
+            assert!(!result.status.success(), "accepted {locale} {expected:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("protected tokens"));
+            assert_eq!(output, existing);
+        }
+    }
+}
