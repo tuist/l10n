@@ -3287,3 +3287,76 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
         }
     }
 }
+
+#[test]
+fn malformed_po_responses_fail_validation_without_killing_workers() {
+    // rspolib panicked on these shapes; one reached Tuist's dashboard.po run.
+    let malformed = [
+        "msgid \"\"\nmsgstr \"Language: de\\n\"\n\nmsgid \"Hello\"\nmsgstr \"Hallo\"\nmsgstr \"Hallo\"\n",
+        "msgid \"\"\nmsgstr \"Language: de\\n\"\n\nmsgid \"Hello\"\nmsgstr \"Hallo\"\nmsgstr[0] \"Hallo\"\n",
+        "msgid \"\"\nmsgstr \"Language: de\\n\"\n\nmsgstr \"Hallo\"\n",
+    ];
+    for bad in malformed {
+        for retries in [1, 0] {
+            let root = TempDir::new().unwrap();
+            write(
+                root.path(),
+                "L10N.md",
+                &format!("---\nsources: {{'a.pot': 'a-de.po', 'b.pot': 'b-de.po'}}\ntargets: [de]\nretries: {retries}\n---\n"),
+            );
+            for name in ["a", "b"] {
+                write(
+                    root.path(),
+                    &format!("{name}.pot"),
+                    "msgid \"\"\nmsgstr \"\"\n\nmsgid \"Hello\"\nmsgstr \"\"\n",
+                );
+            }
+            let provider = Provider::new(move |units, index| {
+                units
+                    .iter()
+                    .map(|unit| {
+                        // The first response for a.pot is malformed.
+                        if index == 0 || (retries == 0 && unit.contains("Hello") && index < 2) {
+                            return bad.to_owned();
+                        }
+                        let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                        catalog.metadata.insert("Language".into(), "de".into());
+                        for entry in &mut catalog.entries {
+                            entry.msgstr = Some("Hallo".into());
+                        }
+                        catalog.to_string()
+                    })
+                    .collect()
+            });
+            let result = run(root.path(), Some(&provider), &["translate", "--jobs", "2"]);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!stderr.contains("translation worker panicked"), "{stderr}");
+            assert_ne!(result.status.code(), Some(101), "{stderr}");
+            if retries == 1 {
+                success(result);
+                for name in ["a", "b"] {
+                    let output =
+                        fs::read_to_string(root.path().join(format!("{name}-de.po"))).unwrap();
+                    assert!(output.contains("msgstr \"Hallo\""), "{output}");
+                }
+            } else {
+                assert_eq!(result.status.code(), Some(1), "{stderr}");
+                assert!(stderr.contains("malformed PO catalog"), "{stderr}");
+                assert!(stderr.contains("invalid translation unit 1"), "{stderr}");
+                // A malformed response is never staged as a draft or written.
+                let written = ["a", "b"]
+                    .iter()
+                    .filter(|name| root.path().join(format!("{name}-de.po")).exists())
+                    .count();
+                assert!(written < 2);
+                for draft in fs::read_dir(root.path().join(".l10n/resume"))
+                    .into_iter()
+                    .flatten()
+                {
+                    let text = fs::read_to_string(draft.unwrap().path()).unwrap();
+                    assert!(!text.contains("msgstr \\\"Hallo\\\"\\nmsgstr"), "{text}");
+                }
+            }
+        }
+    }
+}

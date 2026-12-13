@@ -245,7 +245,7 @@ impl Document {
                 }
             }
             "po" | "pot" => {
-                let catalog = rspolib::pofile(source)?;
+                let catalog = parse_po(source)?;
                 let missing = catalog
                     .entries
                     .iter()
@@ -345,7 +345,7 @@ impl Document {
         if !matches!(self.content, Content::Po { .. }) {
             return;
         }
-        if let Ok(previous) = rspolib::pofile(output) {
+        if let Ok(previous) = parse_po(output) {
             self.po_header = ["Language", "Plural-Forms"]
                 .into_iter()
                 .filter_map(|key| Some((key.to_owned(), previous.metadata.get(key)?.clone())))
@@ -354,7 +354,7 @@ impl Document {
     }
 
     fn pinned_po(&self, output: &str) -> String {
-        match rspolib::pofile(output) {
+        match parse_po(output) {
             Ok(mut catalog) if !self.po_header.is_empty() => {
                 catalog.metadata.extend(self.po_header.iter().cloned());
                 po_string(&catalog)
@@ -413,8 +413,8 @@ impl Document {
         if stored.get("header") != current.get("header") {
             return Ok(());
         }
-        let mut catalog = rspolib::pofile(self.original.as_str())?;
-        let previous = rspolib::pofile(output)?;
+        let mut catalog = parse_po(self.original.as_str())?;
+        let previous = parse_po(output)?;
         let mut missing = Vec::new();
         for (index, entry) in catalog.entries.iter_mut().enumerate() {
             if entry.obsolete || entry.msgid.is_empty() {
@@ -468,7 +468,7 @@ impl Document {
                 let mut catalog = catalog.as_ref().clone();
                 for (position, translation) in translations.iter().enumerate() {
                     self.validate_unit(position, translation)?;
-                    let subset = rspolib::pofile(self.pinned_po(translation).as_str())?;
+                    let subset = parse_po(self.pinned_po(translation).as_str())?;
                     if position == 0 && !reuse_header {
                         // Choose one translated header, never a last-response-wins merge.
                         catalog.metadata = subset.metadata.clone();
@@ -919,6 +919,15 @@ fn po_units(catalog: &rspolib::POFile, missing: &[usize]) -> Vec<String> {
         .collect()
 }
 
+/// rspolib 0.1.2 panics on some malformed catalogs, such as a repeated
+/// msgstr or a msgstr without msgid, through a missing parser transition.
+/// Model output must fail validation like any other invalid unit instead.
+pub fn parse_po(text: &str) -> Result<rspolib::POFile> {
+    std::panic::catch_unwind(|| rspolib::pofile(text))
+        .map_err(|_| anyhow::anyhow!("malformed PO catalog"))?
+        .map_err(Into::into)
+}
+
 fn po_string(catalog: &rspolib::POFile) -> String {
     let mut header = catalog.clone();
     header.entries.clear();
@@ -933,8 +942,8 @@ fn po_string(catalog: &rspolib::POFile) -> String {
 }
 
 fn validate_po(source: &str, output: &str) -> Result<()> {
-    let source = rspolib::pofile(source)?;
-    let target = rspolib::pofile(output).context("invalid translated PO catalog")?;
+    let source = parse_po(source)?;
+    let target = parse_po(output).context("invalid translated PO catalog")?;
     let original = source
         .entries
         .iter()

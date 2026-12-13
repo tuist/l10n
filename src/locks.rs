@@ -187,7 +187,7 @@ pub fn po_key(entry: &rspolib::POEntry) -> String {
 }
 
 pub fn po_units(source: &str) -> Result<BTreeMap<String, String>> {
-    let file = rspolib::pofile(source)?;
+    let file = crate::document::parse_po(source)?;
     let mut units: BTreeMap<_, _> = file
         .entries
         .iter()
