@@ -2,7 +2,7 @@ use crate::{cache, config::safe_path, git, locks};
 use anyhow::{bail, ensure, Context, Result};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{collections::HashMap, fs, path::Path, process::Stdio, time::Duration};
 
 pub fn branch(root: &Path, base: &str) -> Result<String> {
     let branch = format!("{base}-checkpoints");
@@ -121,6 +121,33 @@ fn contains(root: &Path, head: Option<&str>, path: &str) -> Result<bool> {
     Ok(false)
 }
 
+fn addition_ranks(root: &Path, head: &str) -> Result<HashMap<String, usize>> {
+    let output = git::run(
+        root,
+        &[
+            "log",
+            "-m",
+            "--first-parent",
+            "--format=%x00COMMIT%x00",
+            "--name-only",
+            "-z",
+            "--diff-filter=A",
+            head,
+        ],
+    )?;
+    let mut ranks = HashMap::new();
+    let mut rank = 0usize;
+    for part in output.split(|&byte| byte == 0) {
+        let token = std::str::from_utf8(part)?.trim_start_matches('\n');
+        if token == "COMMIT" {
+            rank += 1;
+        } else if !token.is_empty() {
+            ranks.entry(token.to_owned()).or_insert(rank);
+        }
+    }
+    Ok(ranks)
+}
+
 pub fn restore(root: &Path, base: &str) -> Result<()> {
     let branch = branch(root, base)?;
     let Some(head) = fetch(root, &branch)? else {
@@ -128,9 +155,10 @@ pub fn restore(root: &Path, base: &str) -> Result<()> {
     };
     let directory = safe_path(root, ".l10n/cache")?;
     fs::create_dir_all(directory)?;
-    let mut count = 0;
+    let ranks = addition_ranks(root, &head)?;
     let records = git::run(root, &["ls-tree", "-r", "-z", &head])?;
     let pattern = Regex::new(r"^records/[0-9a-f]{64}\.json$").unwrap();
+    let mut paths = Vec::new();
     for entry in records.split(|&c| c == 0).filter(|entry| !entry.is_empty()) {
         let separator = entry
             .iter()
@@ -142,16 +170,37 @@ pub fn restore(root: &Path, base: &str) -> Result<()> {
             metadata.starts_with(b"100644 ") && pattern.is_match(path),
             "checkpoint branch contains an unexpected path"
         );
+        let rank = ranks.get(path).copied().unwrap_or(usize::MAX);
+        paths.push((rank, path.to_owned()));
+    }
+    // Restore newest checkpoints first so an older record on the append-only
+    // branch cannot shadow a later repaired translation for the same unit key.
+    paths.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut restored = HashMap::<String, (usize, String)>::new();
+    let mut count = 0;
+    for (rank, path) in paths {
         let record = validate(&git::run(root, &["show", &format!("{head}:{path}")])?)?;
         ensure!(
             Some(record_key(&record).as_str())
-                == Path::new(path).file_stem().and_then(|v| v.to_str()),
+                == Path::new(&path).file_stem().and_then(|v| v.to_str()),
             "checkpoint record digest mismatch"
         );
+        let translated_at = record["lock"]["translated_at"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         for (key, value) in record["units"].as_object().unwrap() {
-            let path = format!(".l10n/cache/{key}.json");
-            if !safe_path(root, &path)?.exists() {
-                cache::write(root, &path, &serde_json::to_vec(value)?)?;
+            let unit_path = format!(".l10n/cache/{key}.json");
+            let full = safe_path(root, &unit_path)?;
+            let write = match restored.get(key) {
+                Some((prev_rank, prev_ts)) => {
+                    rank == *prev_rank && translated_at.as_str() > prev_ts.as_str()
+                }
+                None => !full.exists(),
+            };
+            if write {
+                cache::write(root, &unit_path, &serde_json::to_vec(value)?)?;
+                restored.insert(key.clone(), (rank, translated_at.clone()));
             }
         }
         count += 1;

@@ -849,6 +849,73 @@ class RecoveryTest(unittest.TestCase):
         after = self.command(checkout, "git", "ls-remote", "origin", "refs/heads/l10n/translations-checkpoints").stdout.split()[0]
         self.assertEqual(after, before)
 
+    def test_repaired_duplicate_markdown_unit_checkpoint_replays_without_inference(self):
+        doc = (
+            "- **Defining your own macro** as part of your project.\n\n"
+            "### Defining your own macro {#defining-your-own-macro}\n"
+        )
+        self.write("dependencies.md", doc)
+        self.write("L10N.md", "---\nsources: {'dependencies.md': 'de.md'}\ntargets: [de]\nretries: 2\n---\n")
+        self.git("add", "dependencies.md", "L10N.md")
+        self.commit("add duplicate markdown unit fixture")
+        self.git("push", "--quiet", "origin", "main")
+
+        # Seed an older checkpoint whose shared unit key ends with a space:
+        # valid in the heading, invalid inside strong emphasis.
+        seed = self.fresh_checkout()
+        self.translate(seed, credentials=True)
+        poisoned_key = None
+        for path in (seed / ".l10n/cache").glob("*.json"):
+            if json.loads(path.read_text()) == "Defining your own macro":
+                poisoned_key = path.stem
+                path.write_text(json.dumps("Defining your own macro. "))
+        self.assertIsNotNone(poisoned_key)
+        old_units = {p.stem: json.loads(p.read_text()) for p in (seed / ".l10n/cache").glob("*.json")}
+        old_lock = json.loads((seed / ".10n/dependencies.md/de.lock").read_text())
+        old_lock["translated_at"] = "2026-12-07T03:03:48Z"
+        old_record = {"lock": old_lock, "output": (seed / "de.md").read_text(), "units": old_units}
+        published = subprocess.run(CHECKPOINT, cwd=seed, env=self.env,
+                                   input=json.dumps(old_record), text=True, capture_output=True)
+        self.assertEqual(published.returncode, 0, published.stderr)
+        shutil.rmtree(seed)
+
+        # First run restores the old checkpoint, repairs the failing shared unit
+        # once, updates local memory, and publishes a new checkpoint record.
+        run1 = self.fresh_checkout()
+        self.command(run1, "l10n", "checkpoint", "restore")
+        before = len(self.calls)
+        env = dict(self.env, L10N_API_KEY="fixture-not-a-secret")
+        result = self.command(run1, "l10n", "translate", "--checkpoint-branch", "l10n/translations", env=env)
+        self.assertIn("invalid translation unit 1: translation changed Markdown structure", result.stderr)
+        self.assertEqual(len(self.calls) - before, 1)
+        self.assertFalse(json.loads((run1 / f".l10n/cache/{poisoned_key}.json").read_text()).endswith(" "))
+
+        # Warm-cache replay on a fresh checkout must succeed with zero provider calls.
+        warm = self.root / "warm-replay"
+        self.command(self.root, "git", "clone", "--quiet", "--depth=1", "--branch", "main",
+                     self.remote.as_uri(), str(warm))
+        shutil.copytree(run1 / ".l10n/cache", warm / ".l10n/cache")
+        self.command(warm, "l10n", "checkpoint", "restore")
+        before = len(self.calls)
+        warm_summary = json.loads(self.translate(warm).stdout)
+        self.assertEqual(warm_summary["translated_units"], 0)
+        self.assertEqual(len(self.calls), before)
+
+        # Fresh checkpoint-only restore (no actions/cache) must prefer the newer
+        # repaired checkpoint over the older poisoned record on the same branch.
+        fresh = self.root / "checkpoint-only-replay"
+        self.command(self.root, "git", "clone", "--quiet", "--depth=1", "--branch", "main",
+                     self.remote.as_uri(), str(fresh))
+        self.command(fresh, "l10n", "checkpoint", "restore")
+        self.assertFalse(json.loads((fresh / f".l10n/cache/{poisoned_key}.json").read_text()).endswith(" "))
+        before = len(self.calls)
+        fresh_summary = json.loads(self.translate(fresh).stdout)
+        self.assertEqual(fresh_summary["translated_units"], 0)
+        self.assertEqual(len(self.calls), before)
+        shutil.rmtree(run1)
+        shutil.rmtree(warm)
+        shutil.rmtree(fresh)
+
     def test_rejects_changed_lock_ownership(self):
         self.git("switch", "--quiet", "l10n/translations")
         lock = json.loads(self.lock)

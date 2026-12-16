@@ -229,10 +229,17 @@ pub fn translate(
                 "translation draft length mismatch"
             );
             for (index, candidate) in draft.into_iter().enumerate() {
-                if translated[index].is_none() {
+                if translated[index].is_none()
+                    || translated[index]
+                        .as_deref()
+                        .is_some_and(|text| doc.validate_unit(index, text).is_err())
+                {
                     if let Some(text) =
                         candidate.filter(|text| doc.validate_unit(index, text).is_ok())
                     {
+                        if translated[index].is_some() {
+                            summary.cached_units = summary.cached_units.saturating_sub(1);
+                        }
                         translated[index] = Some(text);
                         summary.resumed_units += 1;
                     }
@@ -316,11 +323,23 @@ pub fn translate(
                     .collect::<Result<Vec<_>>>()?;
                 // Revalidate cached pieces too; assembly and repository validation
                 // still gate translation memory, outputs, locks and checkpoints.
+                // When a cached value fails in one context of a shared unit key,
+                // clear every occurrence holding that value so a later occurrence
+                // cannot write the broken translation back to cache or checkpoints.
+                let mut invalid = None;
                 for (index, value) in values.iter().enumerate() {
                     if let Err(error) = doc.validate_unit(index, value) {
-                        translated[index] = None;
-                        return Err(error);
+                        let key = &keys[index];
+                        for (other, slot) in translated.iter_mut().enumerate() {
+                            if &keys[other] == key && slot.as_deref() == Some(value.as_str()) {
+                                *slot = None;
+                            }
+                        }
+                        invalid.get_or_insert(error);
                     }
+                }
+                if let Some(error) = invalid {
+                    return Err(error);
                 }
                 let rendered = doc.render(&values).and_then(|rendered| {
                     let _guard = persistence.lock().unwrap();
@@ -368,8 +387,40 @@ pub fn translate(
         }
         let output = accepted.context("no accepted translation")?;
         let _guard = persistence.lock().unwrap();
-        for (key, text) in keys.iter().zip(&translated) {
-            cache.put(key, text.as_deref().unwrap())?;
+        // A unit key can appear in more than one context (such as inside emphasis
+        // and inside a heading). Only persist a value under that key when it
+        // validates in every context where the key appears in this document.
+        let mut positions = std::collections::HashMap::<&String, Vec<usize>>::new();
+        for (index, key) in keys.iter().enumerate() {
+            positions.entry(key).or_default().push(index);
+        }
+        let mut units = std::collections::BTreeMap::<&String, &str>::new();
+        for (key, indices) in &positions {
+            let chosen = if indices.len() == 1 {
+                translated[indices[0]].as_deref()
+            } else {
+                let first = translated[indices[0]].as_deref();
+                if indices
+                    .iter()
+                    .all(|&index| translated[index].as_deref() == first)
+                {
+                    first
+                } else {
+                    indices.iter().find_map(|&index| {
+                        let text = translated[index].as_deref()?;
+                        indices
+                            .iter()
+                            .all(|&other| other == index || doc.validate_unit(other, text).is_ok())
+                            .then_some(text)
+                    })
+                }
+            };
+            if let Some(text) = chosen {
+                units.insert(*key, text);
+            }
+        }
+        for (key, text) in &units {
+            cache.put(key, text)?;
         }
         if resume_path.is_file() {
             fs::remove_file(&resume_path)?;
@@ -379,20 +430,12 @@ pub fn translate(
         }
         let entry = Lock::new(item, tree, &output, &source, root)?;
         if let Some(branch) = checkpoint_branch {
-            let units = keys
-                .iter()
-                .zip(&translated)
-                .collect::<std::collections::BTreeMap<_, _>>();
             let record = serde_json::json!({"lock": entry, "output": output, "units": units});
             crate::checkpoint::publish(root, branch, &record)
                 .with_context(|| format!("file checkpoint failed for {}", item.output))?;
         }
         if let Some(program) = checkpoint {
             use std::io::Write;
-            let units = keys
-                .iter()
-                .zip(&translated)
-                .collect::<std::collections::BTreeMap<_, _>>();
             let record = serde_json::json!({"lock": entry, "output": output, "units": units});
             let mut child = Command::new(program)
                 .current_dir(root)

@@ -3360,3 +3360,124 @@ fn malformed_po_responses_fail_validation_without_killing_workers() {
         }
     }
 }
+
+#[test]
+fn duplicate_markdown_unit_keys_persist_context_safe_cache_values() {
+    // Mirrors Tuist's projects/dependencies.md units 140 and 142: the same
+    // source phrase appears inside strong emphasis and inside a heading.
+    let bold_first = "- **Defining your own macro** as part of your project.\n\n### Defining your own macro {#defining-your-own-macro}\n";
+    let heading_first = "### Defining your own macro {#defining-your-own-macro}\n\n- **Defining your own macro** as part of your project.\n";
+    let replay_without_credentials = |root: &Path, url: &str| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_l10n"))
+                .args(["-C", root.to_str().unwrap(), "translate"])
+                .env("L10N_API_URL", url)
+                .env_remove("L10N_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("GITHUB_OUTPUT")
+                .env("STRUO_CACHE_PROVIDER", "local")
+                .output()
+                .unwrap(),
+        )
+    };
+    for (order, source) in [("bold-first", bold_first), ("heading-first", heading_first)] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dependencies.md': 'ko.md'}\ntargets: [ko]\nretries: 2\n---\n",
+        );
+        write(root.path(), "dependencies.md", source);
+        let provider = Provider::new(move |units, call| {
+            let mut seen = 0usize;
+            units
+                .iter()
+                .map(|unit| {
+                    if unit == "Defining your own macro" {
+                        seen += 1;
+                        // Call 0 returns a trailing-space heading translation on one
+                        // occurrence and a clean emphasis-safe translation on the other.
+                        let trailing = call == 0
+                            && ((order == "bold-first" && seen == 2)
+                                || (order == "heading-first" && seen == 1));
+                        if trailing {
+                            "직접 매크로 정의하기. ".into()
+                        } else {
+                            "직접 매크로 정의하기".into()
+                        }
+                    } else {
+                        unit.replace("as part of your project.", "프로젝트의 일부로.")
+                    }
+                })
+                .collect()
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(provider.count(), 1, "{order}");
+
+        // Remove output and lock so the next run must replay strictly from unit memory
+        // without provider credentials.
+        fs::remove_file(root.path().join("ko.md")).unwrap();
+        fs::remove_file(root.path().join(".10n/dependencies.md/ko.lock")).unwrap();
+        let replay = replay_without_credentials(root.path(), &provider.url);
+        assert_eq!(replay["translated_units"], 0, "{order}");
+        assert_eq!(replay["cached_units"], 3, "{order}");
+        assert_eq!(provider.count(), 1, "{order}");
+        let output = fs::read_to_string(root.path().join("ko.md")).unwrap();
+        assert!(output.contains("**직접 매크로 정의하기**"), "{output}");
+        assert!(
+            output.contains("### 직접 매크로 정의하기 {#defining-your-own-macro}"),
+            "{output}"
+        );
+
+        // Now poison the cached key with a trailing-space translation (valid in
+        // the heading, invalid in strong emphasis), remove output/lock, and
+        // confirm one repair permanently replaces the poisoned cache entry.
+        let mut poisoned = false;
+        for entry in fs::read_dir(root.path().join(".l10n/cache")).unwrap() {
+            let path = entry.unwrap().path();
+            if fs::read_to_string(&path).unwrap() == "\"직접 매크로 정의하기\"" {
+                fs::write(&path, "\"직접 매크로 정의하기. \"").unwrap();
+                poisoned = true;
+            }
+        }
+        assert!(poisoned, "{order}");
+        fs::remove_file(root.path().join("ko.md")).unwrap();
+        fs::remove_file(root.path().join(".10n/dependencies.md/ko.lock")).unwrap();
+        success(run(root.path(), Some(&provider), &["translate"]));
+        assert_eq!(provider.count(), 2, "{order}");
+
+        fs::remove_file(root.path().join("ko.md")).unwrap();
+        fs::remove_file(root.path().join(".10n/dependencies.md/ko.lock")).unwrap();
+        let zero_call = replay_without_credentials(root.path(), &provider.url);
+        assert_eq!(zero_call["translated_units"], 0, "{order}");
+        assert_eq!(zero_call["cached_units"], 3, "{order}");
+        assert_eq!(provider.count(), 2, "{order}");
+
+        // Negative control: returning a trailing-space translation for the bold
+        // unit must still fail Markdown structure validation.
+        fs::remove_file(root.path().join("ko.md")).unwrap();
+        fs::remove_file(root.path().join(".10n/dependencies.md/ko.lock")).unwrap();
+        fs::remove_dir_all(root.path().join(".l10n")).unwrap();
+        let invalid = Provider::new(|units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    if unit == "Defining your own macro" {
+                        "직접 매크로 정의하기. ".into()
+                    } else {
+                        unit.clone()
+                    }
+                })
+                .collect()
+        });
+        let rejected = run(root.path(), Some(&invalid), &["translate"]);
+        assert!(!rejected.status.success(), "{order}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("translation changed Markdown structure, code, or markup"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert!(!root.path().join("ko.md").exists());
+    }
+}
