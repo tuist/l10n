@@ -48,14 +48,25 @@ runs:
         key: l10n-units-v1-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: l10n-units-v1-${{ runner.os }}-${{ github.job }}-
     # Saved memory is one archive (see Pack translation memory); older caches
-    # restore as per-file JSON and need no unpacking.
+    # restore as per-file JSON and need no unpacking. If per-file JSON coexists
+    # with the archive (such as a late write during cancellation), keep the
+    # per-file entries ahead of older archive copies.
     - name: Unpack translation memory
       shell: bash
       run: |
         archive=.l10n/cache/l10n-memory.tar
         if [[ -f "$archive" ]]; then
-          tar -xf "$archive" -C .l10n/cache
-          rm "$archive"
+          if [[ -n "$(find .l10n/cache -maxdepth 1 -name '*.json' -type f -print -quit)" ]]; then
+            existing="$(mktemp -d .l10n/cache-existing.XXXXXX)"
+            find .l10n/cache -maxdepth 1 -name '*.json' -type f -exec sh -c 'dst="$1"; shift; mv "$@" "$dst/"' _ "$existing" {} +
+            tar -xf "$archive" -C .l10n/cache
+            rm "$archive"
+            find "$existing" -maxdepth 1 -name '*.json' -type f -exec sh -c 'dst="$1"; shift; mv "$@" "$dst/"' _ .l10n/cache {} +
+            rmdir "$existing"
+          else
+            tar -xf "$archive" -C .l10n/cache
+            rm "$archive"
+          fi
         fi
     - name: Restore unfinished translation drafts
       id: drafts
@@ -69,13 +80,17 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
-      run: l10n checkpoint restore --branch "$L10N_BRANCH"
+      run: |
+        # Let runner cancellation terminate the CLI directly rather than leaving
+        # a background writer racing with post-cancellation memory packing.
+        exec l10n checkpoint restore --branch "$L10N_BRANCH"
     - name: Recover pending translation pull request
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
-      run: l10n recover --branch "$L10N_BRANCH"
+      run: |
+        exec l10n recover --branch "$L10N_BRANCH"
     - name: Translate changed content
       shell: bash
       env:
@@ -133,11 +148,33 @@ runs:
       if: ${{ always() && steps.saved.outputs.memory == 'true' }}
       shell: bash
       run: |
-        archive="$(mktemp)"
-        (cd .l10n/cache && find . -maxdepth 1 -name '*.json' -type f -print0 | tar --null -cf "$archive" -T -)
-        mv .l10n/cache .l10n/cache-unpacked
-        mkdir .l10n/cache
-        mv "$archive" .l10n/cache/l10n-memory.tar
+        # Move the unpacked directory aside first so packing reads a stable snapshot
+        # and any late writer recreating .l10n/cache never collides with mkdir or gets
+        # lost. Preserve an existing archive if Unpack was cancelled mid-way.
+        root="$PWD"
+        unpacked="$(mktemp -d .l10n/cache-unpacked.XXXXXX)"
+        rmdir "$unpacked"
+        mv .l10n/cache "$unpacked"
+        mkdir -p .l10n/cache
+        if [[ -f "$unpacked/l10n-memory.tar" ]]; then
+          if [[ -n "$(find "$unpacked" -maxdepth 1 -name '*.json' -type f -print -quit)" ]]; then
+            existing="$(mktemp -d .l10n/cache-existing.XXXXXX)"
+            find "$unpacked" -maxdepth 1 -name '*.json' -type f -exec sh -c 'dst="$1"; shift; mv "$@" "$dst/"' _ "$existing" {} +
+            tar -xf "$unpacked/l10n-memory.tar" -C "$unpacked"
+            rm "$unpacked/l10n-memory.tar"
+            find "$existing" -maxdepth 1 -name '*.json' -type f -exec sh -c 'dst="$1"; shift; mv "$@" "$dst/"' _ "$unpacked" {} +
+            rmdir "$existing"
+          else
+            tar -xf "$unpacked/l10n-memory.tar" -C "$unpacked"
+            rm "$unpacked/l10n-memory.tar"
+          fi
+        fi
+        if [[ -n "$(find "$unpacked" -maxdepth 1 -name '*.json' -type f -print -quit)" ]]; then
+          archive="$(mktemp "$root/.l10n/l10n-memory.tar.XXXXXX")"
+          (cd "$unpacked" && find . -maxdepth 1 -name '*.json' -type f -print0 | tar --null -cf "$archive" -T -)
+          mkdir -p .l10n/cache
+          mv "$archive" .l10n/cache/l10n-memory.tar
+        fi
     # Keep completed, validated pieces even if a later source fails translation.
     - name: Save translation memory
       if: ${{ always() && steps.memory.outputs.cache-primary-key != '' && steps.pack.outcome == 'success' }}

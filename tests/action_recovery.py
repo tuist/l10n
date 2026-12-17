@@ -1067,6 +1067,183 @@ class RecoveryTest(unittest.TestCase):
                     self.assertEqual(set(staged), {"de.txt", ".10n/source.txt/de.lock"})
                 shutil.rmtree(checkout)
 
+    def test_checkpoint_restore_cancellation_stops_writer_before_pack(self):
+        # Publish a large checkpoint record so `l10n checkpoint restore` actively
+        # writes into .l10n/cache when runner cancellation arrives.
+        units = {f"{index:064x}": f"Hallo {index}" for index in range(6000)}
+        lock = json.loads(self.lock)
+        record = json.dumps({"lock": lock, "output": self.source.replace("Hello", "Hallo"), "units": units})
+        publish = subprocess.run(
+            [*CHECKPOINT, "--branch", "l10n/translations"],
+            cwd=self.work, env=self.env, input=record, text=True, capture_output=True,
+        )
+        self.assertEqual(publish.returncode, 0, publish.stdout + publish.stderr)
+
+        restore_script = self.root / "restore-checkpoints.sh"
+        restore_script.write_text(self.action_step("Restore durable file checkpoints"))
+        self.assertIn("exec l10n recover", self.action_step("Recover pending translation pull request"))
+        pack_script = self.action_step("Pack translation memory")
+        unpack_script = self.action_step("Unpack translation memory")
+        find_script = self.action_step("Find translation memory to save")
+
+        cli = Path(self.env["PATH"].split(os.pathsep)[0]) / "l10n"
+        cli.unlink()
+        cli.write_text('#!/bin/bash\necho "$$" > "$L10N_TEST_PID"\nexec "$L10N_TEST_BINARY" "$@"\n')
+        cli.chmod(0o755)
+        pid_file = self.root / "restore.pid"
+
+        for cancellation in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=cancellation):
+                if pid_file.exists():
+                    pid_file.unlink()
+                checkout = self.fresh_checkout()
+                cache = checkout / ".l10n/cache"
+                step_output = self.root / "restore-step-output"
+                step_output.write_text("")
+                env = dict(
+                    self.env,
+                    L10N_TEST_PID=str(pid_file),
+                    L10N_TEST_BINARY=str(BINARY),
+                    GITHUB_OUTPUT=str(step_output),
+                )
+                process = subprocess.Popen(
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(restore_script)],
+                    cwd=checkout, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, start_new_session=True,
+                )
+                try:
+                    deadline = time.monotonic() + 15
+                    while True:
+                        if cache.is_dir() and any(cache.glob("*.json")):
+                            break
+                        self.assertIsNone(process.poll(), "checkpoint restore exited before cancellation")
+                        self.assertLess(time.monotonic(), deadline, "checkpoint restore never started writing")
+                        time.sleep(0.001)
+                    process.send_signal(cancellation)
+                    process.wait(timeout=5)
+                    self.assertNotEqual(process.returncode, 0)
+                    with self.assertRaises(ProcessLookupError, msg="checkpoint restore survived shell cancellation"):
+                        os.kill(int(pid_file.read_text().strip()), 0)
+
+                    # Packing immediately after cancellation must succeed and keep every written unit.
+                    expected = {p.name: p.read_bytes() for p in cache.glob("*.json")}
+                    self.assertTrue(expected)
+                    self.command(checkout, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                                 find_script, env=env)
+                    self.assertIn("memory=true", step_output.read_text())
+                    self.command(checkout, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                                 pack_script, env=env)
+                    self.assertEqual([p.name for p in cache.iterdir()], ["l10n-memory.tar"])
+                    restored = self.root / f"restored-cancel-{cancellation.value}"
+                    (restored / ".l10n").mkdir(parents=True)
+                    shutil.copytree(cache, restored / ".l10n/cache")
+                    self.command(restored, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                                 unpack_script, env=env)
+                    self.assertEqual(expected, {p.name: p.read_bytes() for p in (restored / ".l10n/cache").iterdir()})
+                finally:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                    if process.stdout:
+                        process.stdout.close()
+                    shutil.rmtree(checkout, ignore_errors=True)
+
+    def test_pack_and_unpack_tolerate_late_writer_and_preserve_coexisting_entries(self):
+        pack_script = self.action_step("Pack translation memory")
+        unpack_script = self.action_step("Unpack translation memory")
+
+        # 1. A late writer recreating .l10n/cache between mv and mkdir must not
+        # fail packing or lose either packed entries or late-written entries.
+        checkout = self.fresh_checkout()
+        cache = checkout / ".l10n/cache"
+        cache.mkdir(parents=True)
+        initial = {f"{index:064x}.json": json.dumps(f"Hallo {index}").encode() for index in range(2500)}
+        for name, value in initial.items():
+            (cache / name).write_bytes(value)
+
+        stop = threading.Event()
+        late_written = {}
+
+        def late_writer():
+            index = 0
+            while not stop.is_set():
+                cache.mkdir(parents=True, exist_ok=True)
+                name = f"1{index:063x}.json"
+                value = json.dumps(f"Late {index}").encode()
+                tmp = cache / f".{name}.tmp"
+                try:
+                    tmp.write_bytes(value)
+                    tmp.rename(cache / name)
+                    late_written[name] = value
+                except FileNotFoundError:
+                    tmp.unlink(missing_ok=True)
+                index += 1
+
+        writer = threading.Thread(target=late_writer)
+        writer.start()
+        try:
+            self.command(checkout, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                         pack_script, env=self.env)
+        finally:
+            stop.set()
+            writer.join()
+
+        self.assertTrue((cache / "l10n-memory.tar").is_file())
+        saved_late = {p.name: p.read_bytes() for p in cache.glob("*.json")}
+        restored = self.root / "restored-race"
+        (restored / ".l10n").mkdir(parents=True)
+        shutil.copytree(cache, restored / ".l10n/cache")
+        self.command(restored, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                     unpack_script, env=self.env)
+        unpacked = {p.name: p.read_bytes() for p in (restored / ".l10n/cache").iterdir()}
+        self.assertNotIn("l10n-memory.tar", unpacked)
+        for name, value in initial.items():
+            self.assertEqual(unpacked.get(name), value)
+        for name, value in saved_late.items():
+            self.assertEqual(unpacked.get(name), value)
+
+        # 2. When l10n-memory.tar and per-file JSON coexist (either on restore
+        # or after a cancelled mid-unpack before pack), per-file JSON wins over
+        # older archive copies while keeping all other archive entries.
+        base_dir = self.root / "coexist-src"
+        (base_dir / ".l10n/cache").mkdir(parents=True)
+        (base_dir / ".l10n/cache/kept.json").write_text('"FromArchive"')
+        (base_dir / ".l10n/cache/repaired.json").write_text('"StaleArchive"')
+        self.command(base_dir, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                     pack_script, env=self.env)
+        archive_bytes = (base_dir / ".l10n/cache/l10n-memory.tar").read_bytes()
+
+        # Unpack precedence: per-file repaired.json and late.json win over tar.
+        unpack_dir = self.root / "coexist-unpack"
+        (unpack_dir / ".l10n/cache").mkdir(parents=True)
+        (unpack_dir / ".l10n/cache/l10n-memory.tar").write_bytes(archive_bytes)
+        (unpack_dir / ".l10n/cache/repaired.json").write_text('"RepairedPerFile"')
+        (unpack_dir / ".l10n/cache/late.json").write_text('"LatePerFile"')
+        self.command(unpack_dir, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                     unpack_script, env=self.env)
+        self.assertEqual(
+            {p.name: p.read_text() for p in (unpack_dir / ".l10n/cache").iterdir()},
+            {"kept.json": '"FromArchive"', "repaired.json": '"RepairedPerFile"', "late.json": '"LatePerFile"'},
+        )
+
+        # Pack after mid-unpack cancellation: merges archive + per-file with per-file precedence.
+        repack_dir = self.root / "coexist-repack"
+        (repack_dir / ".l10n/cache").mkdir(parents=True)
+        (repack_dir / ".l10n/cache/l10n-memory.tar").write_bytes(archive_bytes)
+        (repack_dir / ".l10n/cache/repaired.json").write_text('"RepairedPerFile"')
+        (repack_dir / ".l10n/cache/late.json").write_text('"LatePerFile"')
+        self.command(repack_dir, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                     pack_script, env=self.env)
+        self.assertEqual([p.name for p in (repack_dir / ".l10n/cache").iterdir()], ["l10n-memory.tar"])
+        self.command(repack_dir, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                     unpack_script, env=self.env)
+        self.assertEqual(
+            {p.name: p.read_text() for p in (repack_dir / ".l10n/cache").iterdir()},
+            {"kept.json": '"FromArchive"', "repaired.json": '"RepairedPerFile"', "late.json": '"LatePerFile"'},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
