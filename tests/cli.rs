@@ -4235,3 +4235,148 @@ fn prose_prefix_zero_percentages_preserve_printf_tokens() {
         }
     }
 }
+
+#[test]
+fn literal_protocol_prefix_with_punctuation_preserves_url_protection() {
+    // Exact entry 195 from Tuist's server/priv/gettext/dashboard_account.pot at
+    // 9b3b6ba3f6cec053fa80932cd09ad97f8826ce40. Historical hosted Arabic candidate
+    // bodies were not retained; these constructed translations reproduce the
+    // deterministic phantom-URL failure on sentence punctuation after "https://".
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/authentication_settings_live.html.heex:742
+#, elixir-autogen, elixir-format
+msgid "Your Okta organization URL without the https:// prefix."
+msgstr ""
+"#;
+    for (msgstr, valid) in [
+        // Bare protocol prefix and natural sentence/wrapper punctuation pass.
+        ("عنوان مؤسسة Okta بدون البادئة https://", true),
+        ("عنوان مؤسسة Okta بدون البادئة https://.", true),
+        ("عنوان مؤسسة Okta بدون البادئة https://،", true),
+        ("عنوان مؤسسة Okta بدون البادئة https://؛", true),
+        ("عنوان مؤسسة Okta بدون البادئة (https://).", true),
+        ("عنوان مؤسسة Okta بدون البادئة «https://».", true),
+        ("عنوان مؤسسة Okta بدون البادئة http:// و https://.", true),
+        // Negative controls: real URLs, malformed host/path URLs, inline code,
+        // and placeholders must still be rejected.
+        ("عنوان مؤسسة Okta بدون البادئة https://evil.example", false),
+        ("عنوان مؤسسة Okta بدون البادئة http://127.0.0.1:8080", false),
+        ("عنوان مؤسسة Okta بدون البادئة http://[::1]:8080/api", false),
+        ("عنوان مؤسسة Okta بدون البادئة https://مثال.إختبار", false),
+        ("عنوان مؤسسة Okta بدون البادئة https://.evil.example", false),
+        ("عنوان مؤسسة Okta بدون البادئة https:///evil", false),
+        ("عنوان مؤسسة Okta بدون البادئة https://@evil.example", false),
+        ("عنوان مؤسسة Okta بدون البادئة `https://`.", false),
+        ("عنوان مؤسسة Okta بدون البادئة https://%{host}.", false),
+        ("عنوان مؤسسة Okta بدون البادئة {prefix}.", false),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard_account.pot': 'ar.po'}\ntargets: [ar]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard_account.pot", pot);
+        let reply = msgstr.to_owned();
+        let provider = Provider::new(move |units, _| {
+            assert_eq!(units.len(), 1);
+            let mut catalog = rspolib::pofile(units[0].as_str()).unwrap();
+            catalog.metadata.insert("Language".into(), "ar".into());
+            catalog.metadata.insert(
+                "Plural-Forms".into(),
+                "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);".into(),
+            );
+            catalog.entries[0].msgstr = Some(reply.clone());
+            let mut header = catalog.clone();
+            header.entries.clear();
+            let mut s = header.to_string();
+            s.push('\n');
+            s.push_str(&catalog.entries[0].to_string_with_wrapwidth(usize::MAX));
+            vec![s]
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if valid {
+            success(result);
+            let output = fs::read_to_string(root.path().join("ar.po")).unwrap();
+            let catalog = rspolib::pofile(output.as_str()).unwrap();
+            assert_eq!(catalog.entries[0].msgstr.as_deref(), Some(msgstr));
+            let calls = provider.count();
+            let replay = success(
+                Command::new(env!("CARGO_BIN_EXE_l10n"))
+                    .args(["-C", root.path().to_str().unwrap(), "translate"])
+                    .env("L10N_API_URL", &provider.url)
+                    .env_remove("L10N_API_KEY")
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("GITHUB_OUTPUT")
+                    .env("STRUO_CACHE_PROVIDER", "local")
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(replay["skipped"], 1);
+            assert_eq!(provider.count(), calls);
+        } else {
+            assert!(
+                !result.status.success(),
+                "accepted invalid msgstr: {msgstr}"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("protected tokens"),
+                "stderr for {msgstr}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!root.path().join("ar.po").exists());
+        }
+    }
+
+    // Markdown: bare protocol prefix in parentheses/punctuation is not turned into
+    // a broken autolink, while dropping or mutating a real URL stays rejected.
+    let md_root = TempDir::new().unwrap();
+    write(
+        md_root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'ar.md'}\ntargets: [ar]\nretries: 0\n---\n",
+    );
+    write(
+        md_root.path(),
+        "source.md",
+        "Enter the host without (https://).\n\nVisit https://okta.example.com and https://مثال.إختبار/مسار now.\n",
+    );
+    let md_provider = Provider::new(|units, _| {
+        assert_eq!(
+            units,
+            [
+                "Enter the host without (https://).",
+                "Visit <https://okta.example.com> and <https://مثال.إختبار/مسار> now."
+            ]
+        );
+        vec![
+            "أدخل المضيف بدون (https://).".into(),
+            "تفضل بزيارة <https://okta.example.com> و <https://مثال.إختبار/مسار> الآن.".into(),
+        ]
+    });
+    success(run(md_root.path(), Some(&md_provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(md_root.path().join("ar.md")).unwrap(),
+        "أدخل المضيف بدون (https://).\n\nتفضل بزيارة <https://okta.example.com> و <https://مثال.إختبار/مسار> الآن.\n"
+    );
+
+    // Dropping a real URL down to "https://." fails validation.
+    let drop_root = TempDir::new().unwrap();
+    write(
+        drop_root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'ar.md'}\ntargets: [ar]\nretries: 0\n---\n",
+    );
+    write(
+        drop_root.path(),
+        "source.md",
+        "Visit https://okta.example.com now.\n",
+    );
+    let drop_provider = Provider::new(|_, _| vec!["تفضل بزيارة https://. الآن.".into()]);
+    let dropped = run(drop_root.path(), Some(&drop_provider), &["translate"]);
+    assert!(!dropped.status.success());
+    assert!(String::from_utf8_lossy(&dropped.stderr).contains("protected tokens"));
+    assert!(!drop_root.path().join("ar.md").exists());
+}
