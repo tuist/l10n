@@ -3481,3 +3481,757 @@ fn duplicate_markdown_unit_keys_persist_context_safe_cache_values() {
         assert!(!root.path().join("ko.md").exists());
     }
 }
+
+#[test]
+fn gettext_unusable_legacy_plural_forms_allows_repair_while_keeping_strict_validation() {
+    // Mirrors Tuist's Cantonese dashboard.po, whose existing header has
+    // "Language: yue_Hant\n...Plural-Forms: \n" alongside plural POT entries.
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/components/previews/app_preview.ex:24
+#, elixir-autogen, elixir-format
+msgid "%{app_name} icon"
+msgstr ""
+
+#: lib/tuist_web/live/ops_account_live.ex:1269
+#, elixir-autogen, elixir-format
+msgid "Kura disk claim lowered to %{claim}. %{count} running instance keeps its cache and evicts down to the new budget."
+msgid_plural "Kura disk claim lowered to %{claim}. %{count} running instances keep their caches and evict down to the new budget."
+msgstr[0] ""
+msgstr[1] ""
+
+#: lib/tuist_web/live/ops_account_live.ex:1284
+#, elixir-autogen, elixir-format
+msgid "Kura disk claim raised to %{claim}. Up to %{count} running instance rebuilds its volumes, one replica at a time behind the standby that keeps serving."
+msgid_plural "Kura disk claim raised to %{claim}. Up to %{count} running instances rebuild their volumes, one replica at a time behind the standby that keeps serving."
+msgstr[0] ""
+msgstr[1] ""
+"#;
+    let yue_forms = "nplurals=1; plural=0;";
+    let es_forms = "nplurals=2; plural=(n != 1);";
+    // (existing_plural_forms, plural1_forms, plural1_count, plural2_forms, plural2_count, expected_forms, expected_count, expected_error)
+    for (
+        existing_forms,
+        p1_forms,
+        p1_count,
+        p2_forms,
+        p2_count,
+        expected_forms,
+        expected_count,
+        expected_error,
+    ) in [
+        // Legacy empty, non-numeric, or zero nplurals Plural-Forms allows
+        // provider repair while keeping valid Language pinned and tolerating
+        // empty Plural-Forms on singular units (such as resumed 0.1.37 drafts).
+        (
+            "",
+            Some(yue_forms),
+            1,
+            Some(yue_forms),
+            1,
+            yue_forms,
+            1,
+            None,
+        ),
+        (
+            "invalid",
+            Some(yue_forms),
+            1,
+            Some(yue_forms),
+            1,
+            yue_forms,
+            1,
+            None,
+        ),
+        (
+            "nplurals=0; plural=0;",
+            Some(yue_forms),
+            1,
+            Some(yue_forms),
+            1,
+            yue_forms,
+            1,
+            None,
+        ),
+        // Valid existing Plural-Forms remains strictly pinned: provider omitting
+        // the header inherits it, while downgrading nplurals=2 to nplurals=1 fails.
+        (es_forms, None, 2, None, 2, es_forms, 2, None),
+        (
+            es_forms,
+            Some(yue_forms),
+            1,
+            Some(yue_forms),
+            1,
+            es_forms,
+            2,
+            Some("gettext plural count mismatch"),
+        ),
+        // Negative controls when legacy Plural-Forms is empty:
+        // 1. Provider omits Plural-Forms on a plural unit.
+        (
+            "",
+            None,
+            1,
+            None,
+            1,
+            yue_forms,
+            1,
+            Some("plural catalog requires a Plural-Forms header"),
+        ),
+        // 2. Provider supplies numeric Plural-Forms with the wrong msgstr[] count.
+        (
+            "",
+            Some(es_forms),
+            1,
+            Some(es_forms),
+            1,
+            es_forms,
+            2,
+            Some("gettext plural count mismatch"),
+        ),
+        // 3. Provider returns conflicting numeric Plural-Forms across plural units.
+        (
+            "",
+            Some(yue_forms),
+            1,
+            Some(es_forms),
+            2,
+            yue_forms,
+            1,
+            Some("gettext subcatalog headers disagree on Plural-Forms"),
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard.pot': 'yue_Hant.po'}\ntargets: [yue_Hant]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard.pot", pot);
+        let existing = format!(
+            "msgid \"\"\nmsgstr \"Language: yue_Hant\\nMIME-Version: 1.0\\nContent-Type: text/plain; charset=UTF-8\\nContent-Transfer-Encoding: 8bit\\nPlural-Forms: {existing_forms}\\n\"\n"
+        );
+        write(root.path(), "yue_Hant.po", &existing);
+        let provider = Provider::new(move |units, _| {
+            let mut plural_index = 0usize;
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    catalog.metadata.clear();
+                    // Deliberately return a wrong Language to verify valid
+                    // existing Language stays pinned.
+                    catalog.metadata.insert("Language".into(), "fr".into());
+                    for entry in &mut catalog.entries {
+                        if let Some(plural) = entry.msgid_plural.clone() {
+                            plural_index += 1;
+                            let (forms, count) = if plural_index == 1 {
+                                (p1_forms, p1_count)
+                            } else {
+                                (p2_forms, p2_count)
+                            };
+                            if let Some(forms) = forms {
+                                catalog
+                                    .metadata
+                                    .insert("Plural-Forms".into(), forms.to_owned());
+                            }
+                            entry.msgstr_plural = (0..count)
+                                .map(|i| {
+                                    if i == 0 {
+                                        entry.msgid.clone()
+                                    } else {
+                                        plural.clone()
+                                    }
+                                })
+                                .collect();
+                        } else if !entry.msgid.is_empty() {
+                            // Resumed singular drafts from 0.1.37 carried empty Plural-Forms.
+                            catalog.metadata.insert("Plural-Forms".into(), "".into());
+                            entry.msgstr = Some(entry.msgid.replace("icon", "圖示"));
+                        }
+                    }
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let output = fs::read_to_string(root.path().join("yue_Hant.po")).unwrap();
+        if let Some(error) = expected_error {
+            assert!(
+                !result.status.success(),
+                "accepted case existing={existing_forms:?} p1={p1_forms:?}/{p1_count} p2={p2_forms:?}/{p2_count}"
+            );
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains(error), "expected {error:?}, got: {stderr}");
+            assert_eq!(output, existing);
+        } else {
+            success(result);
+            let catalog = rspolib::pofile(output.as_str()).unwrap();
+            assert_eq!(catalog.metadata["Language"], "yue_Hant");
+            assert_eq!(catalog.metadata["Plural-Forms"], expected_forms);
+            assert_eq!(catalog.entries[1].msgstr_plural.len(), expected_count);
+            assert_eq!(catalog.entries[2].msgstr_plural.len(), expected_count);
+            // Credential-free unchanged rerun skips with zero provider calls.
+            let calls = provider.count();
+            let replay = success(
+                Command::new(env!("CARGO_BIN_EXE_l10n"))
+                    .args(["-C", root.path().to_str().unwrap(), "translate"])
+                    .env("L10N_API_URL", &provider.url)
+                    .env_remove("L10N_API_KEY")
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("GITHUB_OUTPUT")
+                    .env("STRUO_CACHE_PROVIDER", "local")
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(replay["skipped"], 1);
+            assert_eq!(provider.count(), calls);
+        }
+    }
+}
+
+#[test]
+fn gettext_reference_churn_preserves_drafts_memory_legacy_recovery_and_strict_validation() {
+    // Exact shape from Tuist commits f60744df -> 5ef6f183 where only line numbers
+    // shifted in server/priv/gettext/dashboard.pot.
+    let make_pot = |l1: u32, l2: u32, l3: u32, file: &str, msg2: &str| {
+        format!(
+            r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/{file}:{l1}
+#: lib/tuist_web/live/{file}:{l2}
+#: lib/tuist_web/live/pulse_live.ex:632
+#, elixir-autogen, elixir-format
+msgid "No data"
+msgstr ""
+
+#: lib/tuist_web/components/reapi_cache_outputs.ex:171
+#: lib/tuist_web/live/{file}:{l3}
+#, elixir-autogen, elixir-format
+msgid "{msg2}"
+msgstr ""
+"#
+        )
+    };
+    fn serialize_po(catalog: &rspolib::POFile) -> String {
+        let mut header = catalog.clone();
+        header.entries.clear();
+        let mut s = header.to_string();
+        for entry in &catalog.entries {
+            s.push('\n');
+            s.push_str(&entry.to_string_with_wrapwidth(usize::MAX));
+        }
+        s
+    }
+    let translate_unit = |unit: &str, fail_all_results: bool| {
+        let mut catalog = rspolib::pofile(unit).unwrap();
+        catalog
+            .metadata
+            .insert("Language".into(), "yue_Hant".into());
+        catalog
+            .metadata
+            .insert("Plural-Forms".into(), "nplurals=1; plural=0;".into());
+        for entry in &mut catalog.entries {
+            if entry.msgid == "No data" {
+                entry.msgstr = Some("冇資料".into());
+            } else if entry.msgid == "All results" {
+                entry.msgstr = Some(if fail_all_results {
+                    "".into()
+                } else {
+                    "所有結果".into()
+                });
+            } else if entry.msgid == "Every result" {
+                entry.msgstr = Some("每個結果".into());
+            }
+        }
+        serialize_po(&catalog)
+    };
+
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'dashboard.pot': 'yue_Hant.po'}\ntargets: [yue_Hant]\nretries: 0\n---\n",
+    );
+    write(
+        root.path(),
+        "dashboard.pot",
+        &make_pot(279, 320, 344, "mix_build_live.ex", "All results"),
+    );
+
+    // 1. Draft recovery across reference-line-only churn:
+    // Run 1 stages "No data" (unit 1) into .l10n/resume and fails on unit 2.
+    let provider = Provider::new(move |units, call| {
+        units.iter().map(|u| translate_unit(u, call == 0)).collect()
+    });
+    let failed = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("1/2 units staged"),
+        "stderr: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+
+    // Shift ONLY source line numbers (+2, matching f60744df -> 5ef6f183).
+    let pot_shifted = make_pot(281, 322, 346, "mix_build_live.ex", "All results");
+    write(root.path(), "dashboard.pot", &pot_shifted);
+    let resumed = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(resumed["resumed_units"], 1);
+    assert_eq!(resumed["translated_units"], 1);
+    let second_request = provider.requests.lock().unwrap()[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!second_request.contains("No data"));
+    assert!(second_request.contains("All results"));
+    let po_after_draft = fs::read_to_string(root.path().join("yue_Hant.po")).unwrap();
+    assert!(po_after_draft.contains("mix_build_live.ex:281"));
+    assert!(po_after_draft.contains("mix_build_live.ex:322"));
+    assert!(po_after_draft.contains("mix_build_live.ex:346"));
+    assert!(!po_after_draft.contains("mix_build_live.ex:279"));
+
+    // Save the lock tree so we can also construct an exact 0.1.37 legacy snapshot below.
+    let lock_after_draft: Value = serde_json::from_str(
+        &fs::read_to_string(root.path().join(".10n/dashboard.pot/yue_Hant.lock")).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Translation memory recovery across reference-line-only churn with ZERO provider calls:
+    // Remove output and lock (keeping .l10n/cache), shift line numbers again, and replay without credentials.
+    fs::remove_dir_all(root.path().join(".10n")).unwrap();
+    fs::remove_file(root.path().join("yue_Hant.po")).unwrap();
+    let pot_shifted_again = make_pot(500, 541, 600, "mix_build_live.ex", "All results");
+    write(root.path(), "dashboard.pot", &pot_shifted_again);
+    let calls_before = provider.count();
+    let memory_replay = success(
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .args(["-C", root.path().to_str().unwrap(), "translate"])
+            .env("L10N_API_URL", &provider.url)
+            .env_remove("L10N_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GITHUB_OUTPUT")
+            .env("STRUO_CACHE_PROVIDER", "local")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(memory_replay["translated_units"], 0);
+    assert_eq!(memory_replay["cached_units"], 2);
+    assert_eq!(memory_replay["resumed_units"], 0);
+    assert_eq!(provider.count(), calls_before);
+    let po_after_memory = fs::read_to_string(root.path().join("yue_Hant.po")).unwrap();
+    assert!(po_after_memory.contains("mix_build_live.ex:500"));
+    assert!(po_after_memory.contains("mix_build_live.ex:541"));
+    assert!(po_after_memory.contains("mix_build_live.ex:600"));
+    assert!(!po_after_memory.contains("mix_build_live.ex:281"));
+
+    // 3. Manual locks are preserved across line-number-only churn and enforced on meaningful changes.
+    let manual_po = po_after_memory.replace("冇資料", "手動資料");
+    write(root.path(), "yue_Hant.po", &manual_po);
+    write(
+        root.path(),
+        "dashboard.pot",
+        &make_pot(700, 741, 800, "mix_build_live.ex", "All results"),
+    );
+    let manual_skip = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(manual_skip["skipped"], 1);
+    assert_eq!(manual_skip["changed"], json!([]));
+    assert_eq!(provider.count(), calls_before);
+    assert_eq!(
+        fs::read_to_string(root.path().join("yue_Hant.po")).unwrap(),
+        manual_po
+    );
+    write(
+        root.path(),
+        "dashboard.pot",
+        &make_pot(700, 741, 800, "mix_build_live.ex", "Every result"),
+    );
+    let manual_conflict = run(root.path(), Some(&provider), &["translate"]);
+    assert!(!manual_conflict.status.success());
+    assert!(String::from_utf8_lossy(&manual_conflict.stderr)
+        .contains("has manual changes and stale inputs; reconcile it before translating"));
+
+    // 4. Negative controls: meaningful text change and occurrence file-path change must re-translate.
+    fs::remove_dir_all(root.path().join(".10n")).unwrap();
+    fs::remove_file(root.path().join("yue_Hant.po")).unwrap();
+    let changed_text = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(changed_text["cached_units"], 1);
+    assert_eq!(changed_text["translated_units"], 1);
+    assert_eq!(provider.count(), calls_before + 1);
+
+    fs::remove_dir_all(root.path().join(".10n")).unwrap();
+    fs::remove_file(root.path().join("yue_Hant.po")).unwrap();
+    write(
+        root.path(),
+        "dashboard.pot",
+        &make_pot(700, 741, 800, "other_live.ex", "All results"),
+    );
+    let changed_path = success(run(root.path(), Some(&provider), &["translate"]));
+    assert_eq!(changed_path["cached_units"], 0);
+    assert_eq!(changed_path["translated_units"], 2);
+    assert_eq!(provider.count(), calls_before + 2);
+
+    // 5. Existing 0.1.37 stored recovery compatibility: raw unit keys in .l10n/cache
+    // and raw resume draft in .l10n/resume still recover with zero provider calls.
+    let legacy = TempDir::new().unwrap();
+    write(
+        legacy.path(),
+        "L10N.md",
+        "---\nsources: {'dashboard.pot': 'yue_Hant.po'}\ntargets: [yue_Hant]\nretries: 0\n---\n",
+    );
+    write(legacy.path(), "dashboard.pot", &pot_shifted);
+    let raw_catalog = rspolib::pofile(pot_shifted.as_str()).unwrap();
+    let raw_units = raw_catalog
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut header = raw_catalog.clone();
+            header.entries.clear();
+            let mut s = header.to_string();
+            s.push('\n');
+            s.push_str(&entry.to_string_with_wrapwidth(usize::MAX));
+            s
+        })
+        .collect::<Vec<_>>();
+    let prompt = provider.requests.lock().unwrap()[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let model = provider.requests.lock().unwrap()[0]["model"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let raw_keys = raw_units
+        .iter()
+        .map(|unit| {
+            blake3::hash(
+                &serde_json::to_vec(&json!([
+                    "l10n-unit",
+                    1u32,
+                    &provider.url,
+                    &model,
+                    &prompt,
+                    unit
+                ]))
+                .unwrap(),
+            )
+            .to_hex()
+            .to_string()
+        })
+        .collect::<Vec<_>>();
+    // Seed unit 0 in legacy .l10n/cache/<raw_key>.json and unit 1 in legacy .l10n/resume/<raw_resume_key>.json.
+    write(
+        legacy.path(),
+        &format!(".l10n/cache/{}.json", raw_keys[0]),
+        &serde_json::to_string(&translate_unit(&raw_units[0], false)).unwrap(),
+    );
+    let legacy_resume_key = blake3::hash(
+        &serde_json::to_vec(&json!([
+            "l10n-resume",
+            &lock_after_draft["hash_tree"],
+            &raw_keys
+        ]))
+        .unwrap(),
+    )
+    .to_hex()
+    .to_string();
+    let legacy_resume_rel = format!(".l10n/resume/{legacy_resume_key}.json");
+    write(
+        legacy.path(),
+        &legacy_resume_rel,
+        &serde_json::to_string(&json!([Value::Null, translate_unit(&raw_units[1], false)]))
+            .unwrap(),
+    );
+    let calls_before_legacy = provider.count();
+    let legacy_summary = success(
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .args(["-C", legacy.path().to_str().unwrap(), "translate"])
+            .env("L10N_API_URL", &provider.url)
+            .env_remove("L10N_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GITHUB_OUTPUT")
+            .env("STRUO_CACHE_PROVIDER", "local")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(legacy_summary["translated_units"], 0);
+    assert_eq!(legacy_summary["cached_units"], 1);
+    assert_eq!(legacy_summary["resumed_units"], 1);
+    assert_eq!(provider.count(), calls_before_legacy);
+    assert!(!legacy.path().join(&legacy_resume_rel).exists());
+    let legacy_po = fs::read_to_string(legacy.path().join("yue_Hant.po")).unwrap();
+    assert!(legacy_po.contains("mix_build_live.ex:281"));
+    assert!(legacy_po.contains("mix_build_live.ex:346"));
+
+    // 6. Strict occurrence validation: dropping references, renaming a file path,
+    // or corrupting a line number to non-numeric garbage is still rejected.
+    for corruption in ["drop", "rename", "non_numeric"] {
+        let bad_root = TempDir::new().unwrap();
+        write(
+            bad_root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard.pot': 'yue_Hant.po'}\ntargets: [yue_Hant]\nretries: 0\n---\n",
+        );
+        write(bad_root.path(), "dashboard.pot", &pot_shifted);
+        let bad_provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    catalog
+                        .metadata
+                        .insert("Language".into(), "yue_Hant".into());
+                    catalog
+                        .metadata
+                        .insert("Plural-Forms".into(), "nplurals=1; plural=0;".into());
+                    for entry in &mut catalog.entries {
+                        entry.msgstr = Some("翻譯".into());
+                        match corruption {
+                            "drop" => entry.occurrences.clear(),
+                            "rename" => entry.occurrences[0].0 = "lib/wrong.ex".into(),
+                            "non_numeric" => entry.occurrences[0].1 = "bad".into(),
+                            _ => unreachable!(),
+                        }
+                    }
+                    serialize_po(&catalog)
+                })
+                .collect()
+        });
+        let result = run(bad_root.path(), Some(&bad_provider), &["translate"]);
+        assert!(
+            !result.status.success(),
+            "accepted occurrence corruption {corruption}"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("gettext entry 1 field occurrences changed"),
+            "stderr for {corruption}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!bad_root.path().join("yue_Hant.po").exists());
+    }
+}
+
+#[test]
+fn prose_prefix_zero_percentages_preserve_printf_tokens() {
+    // Exact unit 35 of Tuist's server/priv/docs/en/guides/features/test-code-coverage/struo.md
+    // at bd8fa62bed0513e45250647ae6a55e7a78bbff18. Historical hosted Turkish candidate bodies
+    // were not retained; these constructed Turkish translations reproduce the deterministic
+    // "%0 <word>" validator failure alongside postfix, nonzero prefix, and printf controls.
+    let struo_unit35 = "For LLVM-based collectors (Rust), each file's functions with their first line, call count and covered lines. Names are demangled and a generic function counts once however many types it was instantiated with, as in `tuist cargo test`. A function no test called still appears, at 0%.";
+    let tr_prefix = "LLVM tabanlı toplayıcılar (Rust) için, her dosyanın işlevleri ilk satırları, çağrı sayıları ve kapsanan satırlarıyla birlikte gösterilir. Adlar çözümlenir ve bir genel işlev kaç türle örneklendirilmiş olursa olsun `tuist cargo test` komutunda olduğu gibi bir kez sayılır. Hiçbir testin çağırmadığı bir işlev yine de ";
+    for (input, output, valid) in [
+        // Exact struo.md unit 35 with natural Turkish prefix %0 prose (including
+        // words starting with printf length-modifier letters h/l and spaced "% 0").
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 olarak görünür."),
+            true,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 ile görünür."),
+            true,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 değildir."),
+            true,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 hedef olarak görünür."),
+            true,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 listede görünür."),
+            true,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}% 0 olarak görünür."),
+            true,
+        ),
+        // Ordinary postfix percentages and nonzero prefix percentages stay valid.
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}0% olarak görünür."),
+            true,
+        ),
+        (
+            "Coverage starts at 0%, reaches 50% of targets, and caps at 100%.".into(),
+            "Kapsam %0 ile başlar, hedeflerin %50 kadarını kapsar ve %100 olarak sınırlanır."
+                .into(),
+            true,
+        ),
+        // Mixed prose 0% with distinct genuine printf conversions: valid only when
+        // every printf token is preserved verbatim.
+        (
+            "Appears at 0%. Formats: %d %s %04d %.2f".into(),
+            "%0 olarak görünür. Biçimler: %d %s %04d %.2f".into(),
+            true,
+        ),
+        (
+            "Appears at 0%. Formats: %d %s %04d %.2f".into(),
+            "%0 olarak görünür. Biçimler: %s %04d %.2f".into(),
+            false,
+        ),
+        (
+            "Appears at 0%. Formats: %d %s %04d %.2f".into(),
+            "%0 olarak görünür. Biçimler: %d %s %4d %.2f".into(),
+            false,
+        ),
+        // Genuine printf negative controls on a source with prose 0%:
+        // no space (%0d/%04d/%0s/%0ld/%0hd/%0.2f/%0@), extra flags/width (%0 4d/%0 +d/%0 #x),
+        // or doubled percent (%%0) must all be rejected.
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0d görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%04d görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0s görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0ld görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0hd görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0.2f görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0@ görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 4d görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 +d görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%0 #x görünür."),
+            false,
+        ),
+        (
+            struo_unit35.to_owned(),
+            format!("{tr_prefix}%%0 olarak görünür."),
+            false,
+        ),
+        // Mutated inline code alongside valid Turkish %0 prose is still rejected.
+        (
+            struo_unit35.to_owned(),
+            format!(
+                "{}%0 olarak görünür.",
+                tr_prefix.replace("`tuist cargo test`", "`cargo test`")
+            ),
+            false,
+        ),
+        // Source without prose 0% (no percentage, different percentage, or 0% only inside code)
+        // must not accept "%0 olarak".
+        (
+            "Threshold: 50% unless set.".into(),
+            "Eşik ayarlanmazsa %0 olarak kalır.".into(),
+            false,
+        ),
+        (
+            "Use `0%` in code.".into(),
+            "Kodda `0%` kullanın ve %0 olarak görünür.".into(),
+            false,
+        ),
+        // Mid-token digit before %0 must not be disambiguated as a prefix percentage.
+        (
+            "Appears at 0%.".into(),
+            "50%0 olarak görünür.".into(),
+            false,
+        ),
+        // Ambiguity safeguards when source mixes prose 0% with printf %0 d / %0d:
+        // "0" stays ambiguous so prose cannot mask or replace the printf placeholder.
+        (
+            "Appears at 0%. Format: %0 d".into(),
+            "%0 olarak görünür.".into(),
+            false,
+        ),
+        (
+            "Appears at 0%. Format: %0 d".into(),
+            "0% olarak görünür. Biçim: %0 d".into(),
+            true,
+        ),
+        (
+            "Appears at 0%. Format: %0d".into(),
+            "%0 olarak görünür.".into(),
+            false,
+        ),
+        ("Format: %0 d".into(), "Biçim: %0 o".into(), false),
+        ("Format: %0 d".into(), "Biçim: %0 d".into(), true),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'struo.md': 'tr.md'}\ntargets: [tr]\nretries: 0\n---\n",
+        );
+        write(root.path(), "struo.md", &format!("{input}\n"));
+        let expected = output.clone();
+        let provider = Provider::new(move |units, _| {
+            assert_eq!(units.len(), 1);
+            vec![output.clone()]
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if valid {
+            success(result);
+            assert_eq!(
+                fs::read_to_string(root.path().join("tr.md")).unwrap(),
+                format!("{expected}\n")
+            );
+            let calls = provider.count();
+            let replay = success(
+                Command::new(env!("CARGO_BIN_EXE_l10n"))
+                    .args(["-C", root.path().to_str().unwrap(), "translate"])
+                    .env("L10N_API_URL", &provider.url)
+                    .env_remove("L10N_API_KEY")
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("GITHUB_OUTPUT")
+                    .env("STRUO_CACHE_PROVIDER", "local")
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(replay["skipped"], 1);
+            assert_eq!(provider.count(), calls);
+        } else {
+            assert!(
+                !result.status.success(),
+                "accepted invalid case: {input} -> {expected}"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("protected tokens"),
+                "stderr: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!root.path().join("tr.md").exists());
+        }
+    }
+}

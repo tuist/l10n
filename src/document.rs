@@ -280,16 +280,49 @@ impl Document {
         })
     }
 
-    pub fn legacy_units(&self) -> Option<Vec<String>> {
-        self.legacy_ranges.as_ref().map(|ranges| {
-            ranges
+    pub fn key_units(&self) -> Vec<String> {
+        if matches!(self.content, Content::Po { .. }) {
+            self.units
                 .iter()
-                .map(|range| self.original[range.clone()].to_owned())
+                .map(|unit| crate::locks::normalize_po(unit))
                 .collect()
-        })
+        } else {
+            self.units.clone()
+        }
+    }
+
+    pub fn legacy_units(&self) -> Option<Vec<String>> {
+        if let Some(ranges) = &self.legacy_ranges {
+            return Some(
+                ranges
+                    .iter()
+                    .map(|range| self.original[range.clone()].to_owned())
+                    .collect(),
+            );
+        }
+        if matches!(self.content, Content::Po { .. }) && self.key_units() != self.units {
+            return Some(self.units.clone());
+        }
+        None
     }
 
     pub fn reuse_legacy(&self, values: &[Option<String>]) -> Result<Vec<Option<String>>> {
+        if matches!(self.content, Content::Po { .. }) {
+            ensure!(
+                values.len() == self.units.len(),
+                "legacy translation unit count mismatch"
+            );
+            return Ok(values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    value
+                        .as_ref()
+                        .filter(|text| self.validate_unit(index, text).is_ok())
+                        .cloned()
+                })
+                .collect());
+        }
         let fragments = self.legacy_ranges.as_ref().context("no legacy fragments")?;
         ensure!(
             values.len() == fragments.len(),
@@ -340,16 +373,28 @@ impl Document {
         }
     }
 
-    /// Use the existing target catalog's Language and Plural-Forms for every unit.
+    /// Use the existing target catalog's valid Language and Plural-Forms for every unit.
+    /// Skip empty or non-numeric Plural-Forms so models can repair unusable legacy headers.
     pub fn pin_po_header(&mut self, output: &str) {
         if !matches!(self.content, Content::Po { .. }) {
             return;
         }
         if let Ok(previous) = parse_po(output) {
-            self.po_header = ["Language", "Plural-Forms"]
-                .into_iter()
-                .filter_map(|key| Some((key.to_owned(), previous.metadata.get(key)?.clone())))
-                .collect();
+            self.po_header.clear();
+            if let Some(language) = previous
+                .metadata
+                .get("Language")
+                .filter(|value| !value.trim().is_empty())
+            {
+                self.po_header.push(("Language".into(), language.clone()));
+            }
+            if let Some(forms) = previous
+                .metadata
+                .get("Plural-Forms")
+                .filter(|value| po_nplurals(value).is_some_and(|count| count > 0))
+            {
+                self.po_header.push(("Plural-Forms".into(), forms.clone()));
+            }
         }
     }
 
@@ -389,7 +434,7 @@ impl Document {
     pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {
         let source = &self.units[index];
         if matches!(self.content, Content::Po { .. }) {
-            validate_po(source, &self.pinned_po(output))
+            validate_po(source, &self.pinned_po(output), false)
         } else {
             validate_tokens(source, output).and_then(|()| {
                 if matches!(self.format.as_str(), "md" | "markdown") {
@@ -474,11 +519,27 @@ impl Document {
                         catalog.metadata = subset.metadata.clone();
                         catalog.metadata_is_fuzzy = subset.metadata_is_fuzzy;
                     } else {
-                        for key in ["Language", "Plural-Forms"] {
-                            ensure!(
-                                catalog.metadata.get(key) == subset.metadata.get(key),
-                                "gettext subcatalog headers disagree on {key}"
-                            );
+                        ensure!(
+                            catalog.metadata.get("Language") == subset.metadata.get("Language"),
+                            "gettext subcatalog headers disagree on Language"
+                        );
+                        let current = catalog
+                            .metadata
+                            .get("Plural-Forms")
+                            .filter(|value| po_nplurals(value).is_some_and(|count| count > 0));
+                        let next = subset
+                            .metadata
+                            .get("Plural-Forms")
+                            .filter(|value| po_nplurals(value).is_some_and(|count| count > 0));
+                        match (current, next) {
+                            (Some(a), Some(b)) => ensure!(
+                                a == b,
+                                "gettext subcatalog headers disagree on Plural-Forms"
+                            ),
+                            (None, Some(b)) => {
+                                catalog.metadata.insert("Plural-Forms".into(), b.clone());
+                            }
+                            _ => {}
                         }
                     }
                     if let Some(index) = missing.get(position) {
@@ -559,7 +620,7 @@ impl Document {
                     }
                 }
             }
-            "po" | "pot" => validate_po(&self.original, output)?,
+            "po" | "pot" => validate_po(&self.original, output, true)?,
             "strings" => {
                 let source = apple_entries(&self.original)?;
                 let target = apple_entries(output)?;
@@ -941,7 +1002,30 @@ fn po_string(catalog: &rspolib::POFile) -> String {
     output
 }
 
-fn validate_po(source: &str, output: &str) -> Result<()> {
+fn po_nplurals(forms: &str) -> Option<usize> {
+    Regex::new(r"nplurals\s*=\s*(\d+)")
+        .unwrap()
+        .captures(forms)
+        .and_then(|c| c[1].parse::<usize>().ok())
+}
+
+fn po_occurrence_paths(occurrences: &[(String, String)]) -> Option<Vec<&str>> {
+    if !occurrences
+        .iter()
+        .all(|(_, line)| line.is_empty() || line.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut paths = occurrences
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+    paths.dedup();
+    Some(paths)
+}
+
+fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<()> {
     let source = parse_po(source)?;
     let target = parse_po(output).context("invalid translated PO catalog")?;
     let original = source
@@ -959,13 +1043,18 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
         "gettext active entry count changed"
     );
     for (index, (source, target)) in original.iter().zip(&translated).enumerate() {
+        let occurrences = source.occurrences == target.occurrences
+            || (!strict_occurrences
+                && po_occurrence_paths(&source.occurrences)
+                    .zip(po_occurrence_paths(&target.occurrences))
+                    .is_some_and(|(a, b)| a == b));
         for (field, unchanged) in [
             ("msgctxt", source.msgctxt == target.msgctxt),
             ("msgid", source.msgid == target.msgid),
             ("msgid_plural", source.msgid_plural == target.msgid_plural),
             ("comment", source.comment == target.comment),
             ("tcomment", source.tcomment == target.tcomment),
-            ("occurrences", source.occurrences == target.occurrences),
+            ("occurrences", occurrences),
         ] {
             ensure!(
                 unchanged,
@@ -978,10 +1067,7 @@ fn validate_po(source: &str, output: &str) -> Result<()> {
         .metadata
         .get("Plural-Forms")
         .map_or("", String::as_str);
-    let nplurals = Regex::new(r"nplurals\s*=\s*(\d+)")
-        .unwrap()
-        .captures(forms)
-        .and_then(|c| c[1].parse::<usize>().ok());
+    let nplurals = po_nplurals(forms);
     for entry in target
         .entries
         .iter()
@@ -1256,13 +1342,18 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     };
     let expected = tokens(source);
     let mut actual = tokens(output);
-    // A whole word after a percentage ("90% a menos", "25% la capacidad") also
+    // A whole word after a percentage ("90% a menos", "25% la capacidad") or
+    // after a prefix zero-percentage ("%0 olarak", "%0 ile", "%0 değildir") also
     // looks like printf. Only disambiguate values used as prose in the source.
     // If that value also occurs inside a protected token, keep it ambiguous:
     // prose must never stand in for a missing printf argument, code, or URL.
     let percentages = Regex::new(r"([0-9]+(?:[.,][0-9]+)?)[ \t]*%")?;
+    let prefix_percentages = Regex::new(r"%[ \t]*([0-9]+(?:[.,][0-9]+)?)")?;
     let mut prose_percentages = BTreeMap::new();
-    for percentage in percentages.captures_iter(source) {
+    for percentage in percentages
+        .captures_iter(source)
+        .chain(prefix_percentages.captures_iter(source))
+    {
         let range = percentage.get(0).unwrap().range();
         let prose = !expected
             .iter()
@@ -1284,6 +1375,32 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
                     .trim_start_matches(' ')
                     .bytes()
                     .all(|c| c.is_ascii_alphabetic()))
+        });
+    }
+    for percentage in prefix_percentages.captures_iter(output) {
+        if prose_percentages.get(&percentage[1]) != Some(&true) {
+            continue;
+        }
+        let matched = percentage.get(0).unwrap();
+        let percent = matched.start();
+        if output[..percent]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let after_number = matched.end();
+        actual.retain(|(range, token)| {
+            let tail = token.get(after_number - percent..);
+            !(range.start == percent
+                && tail.is_some_and(|rest| {
+                    rest.starts_with(' ')
+                        && rest
+                            .trim_start_matches(' ')
+                            .bytes()
+                            .all(|c| c.is_ascii_alphabetic())
+                }))
         });
     }
     let counts = |tokens: Vec<(Range<usize>, String)>| {
