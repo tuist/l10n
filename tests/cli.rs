@@ -4380,3 +4380,242 @@ msgstr ""
     assert!(String::from_utf8_lossy(&dropped.stderr).contains("protected tokens"));
     assert!(!drop_root.path().join("ar.md").exists());
 }
+
+#[test]
+fn url_sentence_and_cjk_punctuation_boundaries_preserve_url_and_placeholder_validation() {
+    // Exact entry 41 from Tuist's server/priv/gettext/dashboard_account.pot.
+    // Historical rejected Japanese response bodies from run 50180056759 were
+    // not retained; these synthetic translations reproduce the URL trailing-period
+    // and CJK punctuation-boundary failures alongside strict negative controls.
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/authentication_settings_live.html.heex:788
+#, elixir-autogen, elixir-format
+msgid "The base URL of your identity provider, for example https://auth.example.com."
+msgstr ""
+"#;
+    for (msgstr, valid) in [
+        // Natural Japanese and parenthesized translations around the bare URL.
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.com）です。",
+            true,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.com）。",
+            true,
+        ),
+        (
+            "ID プロバイダーのベース URL。例: https://auth.example.com。",
+            true,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.com など）。",
+            true,
+        ),
+        (
+            "「https://auth.example.com」のような ID プロバイダーのベース URL。",
+            true,
+        ),
+        (
+            "ID プロバイダーのベース URL (例: https://auth.example.com).",
+            true,
+        ),
+        // Negative controls: changed host/scheme/path/query/fragment, directly
+        // attached non-delimiter prose, dropped URL, or duplicated URL.
+        (
+            "ID プロバイダーのベース URL（例: https://evil.example.com）。",
+            false,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: http://auth.example.com）。",
+            false,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.com/v2）。",
+            false,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.com?next=1）。",
+            false,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.com#frag）。",
+            false,
+        ),
+        (
+            "ID プロバイダーのベース URL（例: https://auth.example.comなど）。",
+            false,
+        ),
+        ("ID プロバイダーのベース URL。", false),
+        (
+            "ID プロバイダーのベース URL（https://auth.example.com、https://auth.example.com）。",
+            false,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard_account.pot': 'ja.po'}\ntargets: [ja]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard_account.pot", pot);
+        let reply = msgstr.to_owned();
+        let provider = Provider::new(move |units, _| {
+            assert_eq!(units.len(), 1);
+            let mut catalog = rspolib::pofile(units[0].as_str()).unwrap();
+            catalog.metadata.insert("Language".into(), "ja".into());
+            catalog
+                .metadata
+                .insert("Plural-Forms".into(), "nplurals=1; plural=0;".into());
+            catalog.entries[0].msgstr = Some(reply.clone());
+            let mut header = catalog.clone();
+            header.entries.clear();
+            let mut s = header.to_string();
+            s.push('\n');
+            s.push_str(&catalog.entries[0].to_string_with_wrapwidth(usize::MAX));
+            vec![s]
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if valid {
+            success(result);
+            let output = fs::read_to_string(root.path().join("ja.po")).unwrap();
+            let catalog = rspolib::pofile(output.as_str()).unwrap();
+            assert_eq!(catalog.entries[0].msgstr.as_deref(), Some(msgstr));
+            let calls = provider.count();
+            let replay = success(
+                Command::new(env!("CARGO_BIN_EXE_l10n"))
+                    .args(["-C", root.path().to_str().unwrap(), "translate"])
+                    .env("L10N_API_URL", &provider.url)
+                    .env_remove("L10N_API_KEY")
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("GITHUB_OUTPUT")
+                    .env("STRUO_CACHE_PROVIDER", "local")
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(replay["skipped"], 1);
+            assert_eq!(provider.count(), calls);
+        } else {
+            assert!(
+                !result.status.success(),
+                "accepted invalid msgstr: {msgstr}"
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("protected tokens"),
+                "stderr for {msgstr}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(!root.path().join("ja.po").exists());
+        }
+    }
+
+    // Balanced parentheses, Unicode middle-dot URLs, and combined URL + placeholder controls.
+    let mixed_pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/auth.ex:10
+msgid "Connect %{provider} at https://auth.example.com/oauth?scope=openid."
+msgstr ""
+
+#: lib/tuist_web/live/auth.ex:20
+msgid "See https://en.wikipedia.org/wiki/Rust_(programming_language) and https://ja.wikipedia.org/wiki/アラン・チューリング."
+msgstr ""
+"#;
+    for (first, second, valid) in [
+        (
+            "%{provider}（https://auth.example.com/oauth?scope=openid）に接続します。",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language) と https://ja.wikipedia.org/wiki/アラン・チューリング を参照してください。",
+            true,
+        ),
+        // Changed query parameter.
+        (
+            "%{provider}（https://auth.example.com/oauth?scope=email）に接続します。",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language) と https://ja.wikipedia.org/wiki/アラン・チューリング を参照してください。",
+            false,
+        ),
+        // Changed path.
+        (
+            "%{provider}（https://auth.example.com/login?scope=openid）に接続します。",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language) と https://ja.wikipedia.org/wiki/アラン・チューリング を参照してください。",
+            false,
+        ),
+        // Dropped placeholder.
+        (
+            "プロバイダー（https://auth.example.com/oauth?scope=openid）に接続します。",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language) と https://ja.wikipedia.org/wiki/アラン・チューリング を参照してください。",
+            false,
+        ),
+        // Duplicated placeholder.
+        (
+            "%{provider} と %{provider}（https://auth.example.com/oauth?scope=openid）に接続します。",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language) と https://ja.wikipedia.org/wiki/アラン・チューリング を参照してください。",
+            false,
+        ),
+        // Truncated balanced URL parenthesis.
+        (
+            "%{provider}（https://auth.example.com/oauth?scope=openid）に接続します。",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language と https://ja.wikipedia.org/wiki/アラン・チューリング を参照してください。",
+            false,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'mixed.pot': 'ja.po'}\ntargets: [ja]\nretries: 0\n---\n",
+        );
+        write(root.path(), "mixed.pot", mixed_pot);
+        let replies = [first.to_owned(), second.to_owned()];
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .enumerate()
+                .map(|(idx, unit)| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    catalog.metadata.insert("Language".into(), "ja".into());
+                    catalog
+                        .metadata
+                        .insert("Plural-Forms".into(), "nplurals=1; plural=0;".into());
+                    catalog.entries[0].msgstr = Some(replies[idx].clone());
+                    let mut header = catalog.clone();
+                    header.entries.clear();
+                    let mut s = header.to_string();
+                    s.push('\n');
+                    s.push_str(&catalog.entries[0].to_string_with_wrapwidth(usize::MAX));
+                    s
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if valid {
+            success(result);
+        } else {
+            assert!(!result.status.success(), "accepted invalid pair: {first} / {second}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("protected tokens"));
+            assert!(!root.path().join("ja.po").exists());
+        }
+    }
+
+    // Markdown autolink delimiting keeps trailing sentence punctuation outside <...>.
+    let md_root = TempDir::new().unwrap();
+    write(
+        md_root.path(),
+        "L10N.md",
+        "---\nsources: {'source.md': 'ja.md'}\ntargets: [ja]\nretries: 0\n---\n",
+    );
+    write(
+        md_root.path(),
+        "source.md",
+        "For example https://auth.example.com.\n",
+    );
+    let md_provider = Provider::new(|units, _| {
+        assert_eq!(units, ["For example <https://auth.example.com>."]);
+        vec!["例: <https://auth.example.com>。".into()]
+    });
+    success(run(md_root.path(), Some(&md_provider), &["translate"]));
+    assert_eq!(
+        fs::read_to_string(md_root.path().join("ja.md")).unwrap(),
+        "例: <https://auth.example.com>。\n"
+    );
+}

@@ -1233,8 +1233,39 @@ impl PluralExpression<'_> {
 // "% o" in "%{share}%% of"; translations must keep it. URLs require at least
 // one letter or digit after the scheme so a literal protocol prefix followed
 // by sentence punctuation ("https://.", "https://،", "(https://)") is not
-// misread as an unexpected URL while real ASCII, Unicode, and IPv6 URLs stay protected.
-const PROTECTED_TOKENS: &str = r"%%|\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22\p{L}\p{N}]*[\p{L}\p{N}][^\s<>\x22]*|`+[^`\n]+`+";
+// misread as an unexpected URL, and stop at non-ASCII sentence/enclosing
+// punctuation ("。", "、", "）", "」", "،", "»") so adjacent CJK/RTL prose
+// after closing punctuation is never swallowed into the URL token.
+const PROTECTED_TOKENS: &str = r"%%|\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22。、「」『』【】〈〉《》〔〕（）［］｛｝，．：；！？«»‘’“”‹›،؛؟۔\p{L}\p{N}]*[\p{L}\p{N}][^\s<>\x22。、「」『』【】〈〉《》〔〕（）［］｛｝，．：；！？«»‘’“”‹›،؛؟۔]*|`+[^`\n]+`+";
+
+fn trim_url_token(mut url: &str) -> &str {
+    loop {
+        if let Some(trimmed) = url.strip_suffix(['.', ',', ';', ':', '!', '?', '\'']) {
+            url = trimmed;
+            continue;
+        }
+        if let Some(trimmed) = url.strip_suffix(')') {
+            let opens = trimmed.bytes().filter(|&b| b == b'(').count();
+            let closes = trimmed.bytes().filter(|&b| b == b')').count();
+            if closes < opens {
+                break;
+            }
+            url = trimmed;
+            continue;
+        }
+        if let Some(trimmed) = url.strip_suffix(']') {
+            let opens = trimmed.bytes().filter(|&b| b == b'[').count();
+            let closes = trimmed.bytes().filter(|&b| b == b']').count();
+            if closes < opens {
+                break;
+            }
+            url = trimmed;
+            continue;
+        }
+        break;
+    }
+    url
+}
 
 fn shield_inline_code(source: &str, index: usize) -> (String, Vec<(String, String)>) {
     let mut prefix = format!("{{L10N_CODE_{index}_");
@@ -1298,10 +1329,8 @@ fn delimit_urls(source: &str) -> Result<String> {
             if (token.as_str().starts_with("https://") || token.as_str().starts_with("http://"))
                 && !tags.iter().any(|tag| tag.contains(&start))
             {
-                output.replace_range(
-                    start..range.start + token.end(),
-                    &format!("<{}>", token.as_str()),
-                );
+                let url = trim_url_token(token.as_str());
+                output.replace_range(start..start + url.len(), &format!("<{url}>"));
             }
         }
     }
@@ -1339,7 +1368,13 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
             {
                 continue;
             }
-            matches.push((token.range(), token.as_str().to_owned()));
+            let mut end = token.end();
+            let mut text_token = token.as_str();
+            if text_token.starts_with("https://") || text_token.starts_with("http://") {
+                text_token = trim_url_token(text_token);
+                end = token.start() + text_token.len();
+            }
+            matches.push((token.start()..end, text_token.to_owned()));
         }
         matches
     };
