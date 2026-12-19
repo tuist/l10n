@@ -28,6 +28,10 @@ pub struct Document {
     // Language and plural rules of the existing target catalog. Models often
     // omit or vary them per unit, which must not block valid translations.
     po_header: Vec<(String, String)>,
+    // Fallback CLDR cardinal Plural-Forms derived from the target locale when
+    // the existing target catalog has no usable nplurals (or does not exist yet).
+    // Applied only when a translated unit omits Plural-Forms or leaves it blank.
+    po_default_plural_forms: Option<&'static str>,
 }
 
 impl Document {
@@ -277,6 +281,7 @@ impl Document {
             original: source.into(),
             legacy_ranges,
             po_header: Vec::new(),
+            po_default_plural_forms: None,
         })
     }
 
@@ -374,13 +379,18 @@ impl Document {
     }
 
     /// Use the existing target catalog's valid Language and Plural-Forms for every unit.
-    /// Skip empty or non-numeric Plural-Forms so models can repair unusable legacy headers.
-    pub fn pin_po_header(&mut self, output: &str) {
+    /// When the target header has no usable nplurals (or no target catalog exists yet),
+    /// remember the locale's CLDR cardinal Plural-Forms as a fallback for units whose
+    /// output omits Plural-Forms or leaves it blank, while keeping present-but-wrong
+    /// headers strictly validated.
+    pub fn pin_po_header(&mut self, output: Option<&str>, locale: &str) {
         if !matches!(self.content, Content::Po { .. }) {
             return;
         }
-        if let Ok(previous) = parse_po(output) {
-            self.po_header.clear();
+        self.po_header.clear();
+        self.po_default_plural_forms = None;
+        let mut has_plural_forms = false;
+        if let Some(previous) = output.and_then(|text| parse_po(text).ok()) {
             if let Some(language) = previous
                 .metadata
                 .get("Language")
@@ -394,14 +404,32 @@ impl Document {
                 .filter(|value| po_nplurals(value).is_some_and(|count| count > 0))
             {
                 self.po_header.push(("Plural-Forms".into(), forms.clone()));
+                has_plural_forms = true;
             }
+        }
+        if !has_plural_forms {
+            self.po_default_plural_forms = default_plural_forms(locale);
         }
     }
 
     fn pinned_po(&self, output: &str) -> String {
         match parse_po(output) {
-            Ok(mut catalog) if !self.po_header.is_empty() => {
+            Ok(mut catalog)
+                if !self.po_header.is_empty() || self.po_default_plural_forms.is_some() =>
+            {
                 catalog.metadata.extend(self.po_header.iter().cloned());
+                if let Some(forms) = self.po_default_plural_forms {
+                    if po_has_plural(&catalog)
+                        && catalog
+                            .metadata
+                            .get("Plural-Forms")
+                            .is_none_or(|value| value.trim().is_empty())
+                    {
+                        catalog
+                            .metadata
+                            .insert("Plural-Forms".into(), forms.to_owned());
+                    }
+                }
                 po_string(&catalog)
             }
             // Unparseable output stays as is and fails validation.
@@ -533,7 +561,7 @@ impl Document {
                             .filter(|value| po_nplurals(value).is_some_and(|count| count > 0));
                         match (current, next) {
                             (Some(a), Some(b)) => ensure!(
-                                a == b,
+                                same_plural_forms(a, b),
                                 "gettext subcatalog headers disagree on Plural-Forms"
                             ),
                             (None, Some(b)) => {
@@ -551,6 +579,18 @@ impl Document {
                         catalog.entries[*index].msgstr = translated.msgstr.clone();
                         catalog.entries[*index].msgstr_plural = translated.msgstr_plural.clone();
                         catalog.entries[*index].flags.retain(|f| f != "fuzzy");
+                    }
+                }
+                if po_has_plural(&catalog)
+                    && catalog
+                        .metadata
+                        .get("Plural-Forms")
+                        .is_none_or(|value| po_nplurals(value).is_none_or(|count| count == 0))
+                {
+                    if let Some(forms) = self.po_default_plural_forms {
+                        catalog
+                            .metadata
+                            .insert("Plural-Forms".into(), forms.to_owned());
                     }
                 }
                 po_string(&catalog)
@@ -1002,6 +1042,13 @@ fn po_string(catalog: &rspolib::POFile) -> String {
     output
 }
 
+fn po_has_plural(catalog: &rspolib::POFile) -> bool {
+    catalog
+        .entries
+        .iter()
+        .any(|entry| !entry.obsolete && !entry.msgid.is_empty() && entry.msgid_plural.is_some())
+}
+
 fn po_nplurals(forms: &str) -> Option<usize> {
     Regex::new(r"nplurals\s*=\s*(\d+)")
         .unwrap()
@@ -1105,25 +1152,101 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
     Ok(())
 }
 
+// CLDR integer cardinal Plural-Forms fallback when a target PO catalog has no
+// usable nplurals header. Existing valid headers stay authoritative.
+fn default_plural_forms(locale: &str) -> Option<&'static str> {
+    let base = locale
+        .trim()
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut parts = base.split(['_', '-']).filter(|part| !part.is_empty());
+    let language = parts.next()?;
+    let region = parts.find(|part| {
+        part.len() == 2 || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    match (language, region) {
+        ("pt", Some("br")) => Some("nplurals=2; plural=(n > 1);"),
+        _ => match language {
+            "ay" | "bm" | "bo" | "dz" | "id" | "ig" | "ii" | "in" | "ja" | "jbo" | "jv" | "jw"
+            | "ka" | "kde" | "kea" | "km" | "ko" | "lkt" | "lo" | "ms" | "my" | "nqo" | "osa"
+            | "root" | "sah" | "ses" | "sg" | "su" | "th" | "to" | "ug" | "vi" | "wo" | "yo"
+            | "yue" | "zh" => Some("nplurals=1; plural=0;"),
+            "af" | "an" | "ast" | "az" | "bg" | "bn" | "ca" | "da" | "de" | "el" | "en" | "eo"
+            | "es" | "et" | "eu" | "fi" | "fo" | "fur" | "fy" | "gl" | "ha" | "he" | "hu" | "ia"
+            | "it" | "iw" | "kk" | "kl" | "ku" | "ky" | "lb" | "ml" | "mn" | "mr" | "nb" | "ne"
+            | "nl" | "nn" | "no" | "or" | "pa" | "ps" | "pt" | "rm" | "sc" | "sd" | "si" | "so"
+            | "sq" | "sv" | "sw" | "ta" | "te" | "tk" | "tr" | "ur" | "uz" => {
+                Some("nplurals=2; plural=(n != 1);")
+            }
+            "am" | "as" | "fa" | "fil" | "fr" | "gu" | "hi" | "hy" | "kn" | "ln" | "mg" | "nso"
+            | "oc" | "ti" | "tl" | "wa" | "zu" => Some("nplurals=2; plural=(n > 1);"),
+            "be" | "bs" | "hr" | "ru" | "sr" | "uk" => Some(
+                "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);",
+            ),
+            "pl" => Some(
+                "nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);",
+            ),
+            "cs" | "sk" => Some("nplurals=3; plural=(n==1 ? 0 : n>=2 && n<=4 ? 1 : 2);"),
+            "ro" => {
+                Some("nplurals=3; plural=(n==1 ? 0 : n==0 || (n%100>=1 && n%100<=19) ? 1 : 2);")
+            }
+            "lt" => Some(
+                "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && (n%100<10 || n%100>=20) ? 1 : 2);",
+            ),
+            "lv" => Some(
+                "nplurals=3; plural=(n%10==0 || (n%100>=11 && n%100<=19) ? 0 : n%10==1 && n%100!=11 ? 1 : 2);",
+            ),
+            "sl" => Some(
+                "nplurals=4; plural=(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3);",
+            ),
+            "ga" => Some(
+                "nplurals=5; plural=(n==1 ? 0 : n==2 ? 1 : n>=3 && n<=6 ? 2 : n>=7 && n<=10 ? 3 : 4);",
+            ),
+            "ar" => Some(
+                "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);",
+            ),
+            _ => None,
+        },
+    }
+}
+
+fn eval_plural_expression(forms: &str, count: usize, n: u64) -> Option<usize> {
+    let (_, expression) = forms.split_once("plural=")?;
+    let expression = expression.split(';').next().unwrap_or_default();
+    let mut parser = PluralExpression {
+        text: expression.as_bytes(),
+        position: 0,
+        n,
+    };
+    let index = parser.ternary()?;
+    (parser.finished() && (index as usize) < count).then_some(index as usize)
+}
+
+fn same_plural_forms(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let Some(count) = po_nplurals(a).filter(|&count| count > 0 && po_nplurals(b) == Some(count))
+    else {
+        return false;
+    };
+    (0..1000).all(|n| {
+        eval_plural_expression(a, count, n)
+            .zip(eval_plural_expression(b, count, n))
+            .is_some_and(|(x, y)| x == y)
+    })
+}
+
 // Which plural forms the header's C expression selects for exactly one n.
 // An unparseable expression marks none, keeping every count required.
 fn plural_singles(forms: &str, count: usize) -> Vec<bool> {
     let mut hits = vec![0usize; count];
-    let Some((_, expression)) = forms.split_once("plural=") else {
-        return vec![false; count];
-    };
-    let expression = expression.split(';').next().unwrap_or_default();
     for n in 0..1000 {
-        let mut parser = PluralExpression {
-            text: expression.as_bytes(),
-            position: 0,
-            n,
-        };
-        match parser.ternary() {
-            Some(index) if parser.finished() && (index as usize) < count => {
-                hits[index as usize] += 1
-            }
-            _ => return vec![false; count],
+        match eval_plural_expression(forms, count, n) {
+            Some(index) => hits[index] += 1,
+            None => return vec![false; count],
         }
     }
     hits.into_iter().map(|hits| hits == 1).collect()

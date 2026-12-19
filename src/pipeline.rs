@@ -154,8 +154,9 @@ pub fn translate(
                 }
             }
         }
-        if let (true, Some(output)) = (locks::is_po(&item.source), &current) {
-            doc.pin_po_header(std::str::from_utf8(output)?);
+        if locks::is_po(&item.source) {
+            let existing = current.as_deref().map(std::str::from_utf8).transpose()?;
+            doc.pin_po_header(existing, &item.locale);
         }
         let unit_key = |unit: &String| {
             cache::hash(&(

@@ -3567,19 +3567,59 @@ msgstr[1] ""
             2,
             Some("gettext plural count mismatch"),
         ),
+        // When legacy Plural-Forms is empty on a known locale (yue_Hant),
+        // omitting or blanking Plural-Forms falls back to the locale's CLDR
+        // cardinal rule (nplurals=1; plural=0;), while present-but-wrong
+        // headers and wrong msgstr[] counts stay strictly rejected.
+        ("", None, 1, None, 1, yue_forms, 1, None),
+        ("", Some(""), 1, Some("   "), 1, yue_forms, 1, None),
+        // Equivalent Plural-Forms formatting across explicit and fallback units agrees,
+        // keeping the first explicit plural unit's valid header.
+        (
+            "",
+            Some("nplurals=1; plural=0"),
+            1,
+            None,
+            1,
+            "nplurals=1; plural=0",
+            1,
+            None,
+        ),
         // Negative controls when legacy Plural-Forms is empty:
-        // 1. Provider omits Plural-Forms on a plural unit.
+        // 1. Provider omits Plural-Forms but returns the wrong msgstr[] count for yue_Hant.
         (
             "",
             None,
-            1,
+            2,
             None,
+            2,
+            yue_forms,
+            1,
+            Some("gettext plural count mismatch"),
+        ),
+        // 2. Provider supplies a present-but-malformed Plural-Forms header.
+        (
+            "",
+            Some("invalid"),
+            1,
+            Some("invalid"),
             1,
             yue_forms,
             1,
             Some("plural catalog requires a Plural-Forms header"),
         ),
-        // 2. Provider supplies numeric Plural-Forms with the wrong msgstr[] count.
+        // 3. Provider supplies zero nplurals.
+        (
+            "",
+            Some("nplurals=0; plural=0;"),
+            1,
+            Some("nplurals=0; plural=0;"),
+            1,
+            yue_forms,
+            1,
+            Some("gettext plural count mismatch"),
+        ),
+        // 4. Provider supplies numeric Plural-Forms with the wrong msgstr[] count.
         (
             "",
             Some(es_forms),
@@ -3590,7 +3630,7 @@ msgstr[1] ""
             2,
             Some("gettext plural count mismatch"),
         ),
-        // 3. Provider returns conflicting numeric Plural-Forms across plural units.
+        // 5. Provider returns conflicting numeric Plural-Forms across plural units.
         (
             "",
             Some(yue_forms),
@@ -3599,6 +3639,17 @@ msgstr[1] ""
             2,
             yue_forms,
             1,
+            Some("gettext subcatalog headers disagree on Plural-Forms"),
+        ),
+        // 6. Provider returns conflicting rules with the same nplurals across plural units.
+        (
+            "",
+            Some("nplurals=2; plural=(n != 1);"),
+            2,
+            Some("nplurals=2; plural=(n > 1);"),
+            2,
+            es_forms,
+            2,
             Some("gettext subcatalog headers disagree on Plural-Forms"),
         ),
     ] {
@@ -4618,4 +4669,190 @@ msgstr ""
         fs::read_to_string(md_root.path().join("ja.md")).unwrap(),
         "例: <https://auth.example.com>。\n"
     );
+}
+
+#[test]
+fn gettext_headerless_plural_catalog_falls_back_to_locale_cldr_plural_forms() {
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/dashboard_account.ex:463
+#, elixir-autogen, elixir-format
+msgid "%{count} seat"
+msgid_plural "%{count} seats"
+msgstr[0] ""
+msgstr[1] ""
+"#;
+
+    // 1. Brand-new headerless yue_Hant catalog (no existing .po file) where the
+    //    model omits Plural-Forms completely or leaves it blank.
+    for returned_forms in [None, Some(""), Some("   ")] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard_account.pot': 'yue_Hant.po'}\ntargets: [yue_Hant]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard_account.pot", pot);
+        let provider = Provider::new(move |units, _| {
+            assert_eq!(units.len(), 1);
+            let mut catalog = rspolib::pofile(units[0].as_str()).unwrap();
+            catalog.metadata.clear();
+            catalog
+                .metadata
+                .insert("Language".into(), "yue_Hant".into());
+            if let Some(forms) = returned_forms {
+                catalog
+                    .metadata
+                    .insert("Plural-Forms".into(), forms.to_owned());
+            }
+            catalog.entries[0].msgstr_plural = vec!["%{count} 個席位".into()];
+            vec![catalog.to_string()]
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        let output = fs::read_to_string(root.path().join("yue_Hant.po")).unwrap();
+        let catalog = rspolib::pofile(output.as_str()).unwrap();
+        assert_eq!(catalog.metadata["Language"], "yue_Hant");
+        assert_eq!(catalog.metadata["Plural-Forms"], "nplurals=1; plural=0;");
+        assert_eq!(catalog.entries[0].msgstr_plural, vec!["%{count} 個席位"]);
+        let calls = provider.count();
+        let replay = success(
+            Command::new(env!("CARGO_BIN_EXE_l10n"))
+                .args(["-C", root.path().to_str().unwrap(), "translate"])
+                .env("L10N_API_URL", &provider.url)
+                .env_remove("L10N_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("GITHUB_OUTPUT")
+                .env("STRUO_CACHE_PROVIDER", "local")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(replay["skipped"], 1);
+        assert_eq!(provider.count(), calls);
+    }
+
+    // 2. Locale fallback across all Tuist-configured locales (plus pt_BR) when
+    //    no Plural-Forms exists yet and the model omits it.
+    let single = "nplurals=1; plural=0;";
+    let dual = "nplurals=2; plural=(n != 1);";
+    let dual_gt1 = "nplurals=2; plural=(n > 1);";
+    let polish =
+        "nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);";
+    let russian = "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);";
+    let arabic = "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);";
+    for (locale, expected_forms, count) in [
+        ("yue", single, 1),
+        ("yue_Hant", single, 1),
+        ("zh_Hans", single, 1),
+        ("zh_Hant", single, 1),
+        ("ja", single, 1),
+        ("ko", single, 1),
+        ("ka", single, 1),
+        ("es", dual, 2),
+        ("pt", dual, 2),
+        ("pt_BR", dual_gt1, 2),
+        ("tr", dual, 2),
+        ("pl", polish, 3),
+        ("ru", russian, 3),
+        ("ar", arabic, 6),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            &format!(
+                "---\nsources: {{'dashboard_account.pot': '{locale}.po'}}\ntargets: [{locale}]\nretries: 0\n---\n"
+            ),
+        );
+        write(root.path(), "dashboard_account.pot", pot);
+        let loc = locale.to_owned();
+        let provider = Provider::new(move |units, _| {
+            let mut catalog = rspolib::pofile(units[0].as_str()).unwrap();
+            catalog.metadata.clear();
+            catalog.metadata.insert("Language".into(), loc.clone());
+            // For Arabic, omit %{count} on zero/one/two single-value forms to
+            // confirm the fallback expression works with plural_singles too.
+            catalog.entries[0].msgstr_plural = (0..count)
+                .map(|idx| {
+                    if loc == "ar" && idx <= 2 {
+                        format!("form-{idx}")
+                    } else {
+                        format!("%{{count}} form-{idx}")
+                    }
+                })
+                .collect();
+            vec![catalog.to_string()]
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        let output = fs::read_to_string(root.path().join(format!("{locale}.po"))).unwrap();
+        let catalog = rspolib::pofile(output.as_str()).unwrap();
+        assert_eq!(
+            catalog.metadata["Plural-Forms"], expected_forms,
+            "locale {locale}"
+        );
+        assert_eq!(catalog.entries[0].msgstr_plural.len(), count);
+    }
+
+    // 3. Negative controls on a headerless catalog:
+    //    - Unknown locale omitting Plural-Forms still fails.
+    //    - Known locale omitting Plural-Forms with wrong form count fails.
+    //    - Known locale returning a present-but-wrong Plural-Forms fails.
+    for (locale, returned_forms, count, expected_error) in [
+        (
+            "xx",
+            None,
+            1,
+            "plural catalog requires a Plural-Forms header",
+        ),
+        ("yue_Hant", None, 2, "gettext plural count mismatch"),
+        ("es", None, 1, "gettext plural count mismatch"),
+        (
+            "yue_Hant",
+            Some("broken"),
+            1,
+            "plural catalog requires a Plural-Forms header",
+        ),
+        (
+            "yue_Hant",
+            Some("nplurals=2; plural=(n != 1);"),
+            1,
+            "gettext plural count mismatch",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            &format!(
+                "---\nsources: {{'dashboard_account.pot': '{locale}.po'}}\ntargets: [{locale}]\nretries: 0\n---\n"
+            ),
+        );
+        write(root.path(), "dashboard_account.pot", pot);
+        let loc = locale.to_owned();
+        let provider = Provider::new(move |units, _| {
+            let mut catalog = rspolib::pofile(units[0].as_str()).unwrap();
+            catalog.metadata.clear();
+            catalog.metadata.insert("Language".into(), loc.clone());
+            if let Some(forms) = returned_forms {
+                catalog
+                    .metadata
+                    .insert("Plural-Forms".into(), forms.to_owned());
+            }
+            catalog.entries[0].msgstr_plural = (0..count)
+                .map(|idx| format!("%{{count}} form-{idx}"))
+                .collect();
+            vec![catalog.to_string()]
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        assert!(
+            !result.status.success(),
+            "accepted invalid case locale={locale} forms={returned_forms:?} count={count}"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected_error),
+            "expected {expected_error:?}, got: {stderr}"
+        );
+        assert!(!root.path().join(format!("{locale}.po")).exists());
+    }
 }
