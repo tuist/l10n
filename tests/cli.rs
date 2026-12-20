@@ -4856,3 +4856,144 @@ msgstr[1] ""
         assert!(!root.path().join(format!("{locale}.po")).exists());
     }
 }
+
+#[test]
+fn gettext_units_keep_the_one_matching_entry_and_report_entry_count_mismatches() {
+    // Entries around Tuist dashboard_auth.pot units 262-264 that repeatedly
+    // came back with the wrong number of active entries.
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/connect_live.ex:223
+#, elixir-autogen, elixir-format
+msgid "Setup configures your project, enables dependency caching, and installs compile and test aliases. Commit the updated mix.exs for your team."
+msgstr ""
+
+#: lib/tuist_web/components/user_security.ex:191
+#, elixir-autogen, elixir-format
+msgid "%{name} will no longer connect to your sandboxes. Open sessions stay connected until they end."
+msgstr ""
+
+#: lib/tuist_web/live/authentication_settings_live.html.heex:312
+#, elixir-autogen, elixir-format
+msgid "Add"
+msgstr ""
+"#;
+    let name = "%{name} will no longer connect to your sandboxes. Open sessions stay connected until they end.";
+    let translations = [
+        "設定會配置你嘅專案、啟用依賴快取，並安裝編譯同測試別名。請為團隊提交更新咗嘅 mix.exs。",
+        "%{name} 將唔再連接到你嘅沙盒。已開啟嘅工作階段會保持連線直到結束。",
+        "新增",
+    ];
+    let neighbor = "\n#: lib/tuist_web/live/authentication_settings_live.html.heex:312\nmsgid \"Add\"\nmsgstr \"新增\"\n";
+    let unrelated = "\nmsgid \"Add SSH key\"\nmsgstr \"新增 SSH 金鑰\"\n";
+    let hash = blake3::hash(name.as_bytes()).to_hex()[..12].to_owned();
+    // (mode, accepted, expected diagnostic)
+    for (mode, accepted, diagnostic) in [
+        ("neighbor", true, ""),
+        ("header", true, ""),
+        ("neighbor-and-header", true, ""),
+        ("unrelated", true, ""),
+        ("replaced", false, "expected 1, got 2 (0 matching"),
+        ("repeated", false, "expected 1, got 2 (2 matching"),
+        ("empty", false, "expected 1, got 0 (0 matching"),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard_auth.pot': 'yue_Hant.po'}\ntargets: [yue_Hant]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard_auth.pot", pot);
+        write(
+            root.path(),
+            "yue_Hant.po",
+            "msgid \"\"\nmsgstr \"Language: yue_Hant\\nMIME-Version: 1.0\\nContent-Type: text/plain; charset=UTF-8\\nContent-Transfer-Encoding: 8bit\\nPlural-Forms: \\n\"\n",
+        );
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    let entry = &mut catalog.entries[0];
+                    let position = if entry.msgid == name {
+                        1
+                    } else if entry.msgid == "Add" {
+                        2
+                    } else {
+                        0
+                    };
+                    entry.msgstr = Some(translations[position].into());
+                    let text = catalog.to_string();
+                    if position != 1 {
+                        return text;
+                    }
+                    let header = "msgid \"\"\nmsgstr \"Language: yue_Hant\\n\"\n\n";
+                    let mut header_only = catalog.clone();
+                    header_only.entries.clear();
+                    match mode {
+                        "neighbor" => format!("{text}{neighbor}"),
+                        "header" => format!("{header}{text}"),
+                        "neighbor-and-header" => format!("{header}{text}{neighbor}"),
+                        "unrelated" => format!("{text}{unrelated}"),
+                        "replaced" => format!("{}{neighbor}{unrelated}", header_only),
+                        "repeated" => {
+                            let entry = catalog.entries[0].to_string();
+                            format!("{text}\n{entry}\n")
+                        }
+                        "empty" => header_only.to_string(),
+                        _ => unreachable!(),
+                    }
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        if accepted {
+            success(result);
+            let output = fs::read_to_string(root.path().join("yue_Hant.po")).unwrap();
+            let catalog = rspolib::pofile(output.as_str()).unwrap();
+            let values = catalog
+                .entries
+                .iter()
+                .map(|e| (e.msgid.as_str(), e.msgstr.as_deref().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(values.len(), 3, "{mode}");
+            assert_eq!(values[1], (name, translations[1]), "{mode}");
+            assert_eq!(values[2], ("Add", translations[2]), "{mode}");
+            // Translation memory holds the selected entry: an unchanged
+            // credential-free rerun makes no provider calls.
+            let calls = provider.count();
+            let replay = success(
+                Command::new(env!("CARGO_BIN_EXE_l10n"))
+                    .args(["-C", root.path().to_str().unwrap(), "translate"])
+                    .env("L10N_API_URL", &provider.url)
+                    .env_remove("L10N_API_KEY")
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("GITHUB_OUTPUT")
+                    .env("STRUO_CACHE_PROVIDER", "local")
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(replay["skipped"], 1);
+            assert_eq!(provider.count(), calls);
+        } else {
+            assert!(!result.status.success(), "accepted {mode}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("invalid translation unit 2: gettext active entry count changed")
+                    && stderr.contains(diagnostic)
+                    && stderr.contains(&hash),
+                "{mode}: {stderr}"
+            );
+            for text in translations.iter().chain(["新增 SSH 金鑰"].iter()) {
+                assert!(
+                    !stderr.contains(text),
+                    "{mode} leaked translated text: {stderr}"
+                );
+            }
+            assert!(!fs::read_to_string(root.path().join("yue_Hant.po"))
+                .unwrap()
+                .contains("沙盒"));
+        }
+    }
+}

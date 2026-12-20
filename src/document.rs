@@ -412,34 +412,34 @@ impl Document {
         }
     }
 
-    fn pinned_po(&self, output: &str) -> String {
-        match parse_po(output) {
-            Ok(mut catalog)
-                if !self.po_header.is_empty() || self.po_default_plural_forms.is_some() =>
-            {
-                catalog.metadata.extend(self.po_header.iter().cloned());
-                if let Some(forms) = self.po_default_plural_forms {
-                    if po_has_plural(&catalog)
-                        && catalog
-                            .metadata
-                            .get("Plural-Forms")
-                            .is_none_or(|value| value.trim().is_empty())
-                    {
-                        catalog
-                            .metadata
-                            .insert("Plural-Forms".into(), forms.to_owned());
-                    }
-                }
-                po_string(&catalog)
-            }
-            // Unparseable output stays as is and fails validation.
-            _ => output.to_owned(),
+    fn pinned_po(&self, index: usize, output: &str) -> String {
+        // Unparseable output stays as is and fails validation.
+        let Ok(mut catalog) = parse_po(output) else {
+            return output.to_owned();
+        };
+        let selected = po_select_source_entry(&self.units[index], &mut catalog);
+        if !selected && self.po_header.is_empty() && self.po_default_plural_forms.is_none() {
+            return output.to_owned();
         }
+        catalog.metadata.extend(self.po_header.iter().cloned());
+        if let Some(forms) = self.po_default_plural_forms {
+            if po_has_plural(&catalog)
+                && catalog
+                    .metadata
+                    .get("Plural-Forms")
+                    .is_none_or(|value| value.trim().is_empty())
+            {
+                catalog
+                    .metadata
+                    .insert("Plural-Forms".into(), forms.to_owned());
+            }
+        }
+        po_string(&catalog)
     }
 
     pub fn restore_completion(&self, index: usize, output: &str, repair: bool) -> Result<String> {
         if matches!(self.content, Content::Po { .. }) {
-            return Ok(self.pinned_po(output));
+            return Ok(self.pinned_po(index, output));
         }
         if repair && matches!(self.format.as_str(), "md" | "markdown") {
             let text = delimit_urls(&self.units[index])?;
@@ -462,7 +462,7 @@ impl Document {
     pub fn validate_unit(&self, index: usize, output: &str) -> Result<()> {
         let source = &self.units[index];
         if matches!(self.content, Content::Po { .. }) {
-            validate_po(source, &self.pinned_po(output), false)
+            validate_po(source, &self.pinned_po(index, output), false)
         } else {
             validate_tokens(source, output).and_then(|()| {
                 if matches!(self.format.as_str(), "md" | "markdown") {
@@ -541,7 +541,7 @@ impl Document {
                 let mut catalog = catalog.as_ref().clone();
                 for (position, translation) in translations.iter().enumerate() {
                     self.validate_unit(position, translation)?;
-                    let subset = parse_po(self.pinned_po(translation).as_str())?;
+                    let subset = parse_po(self.pinned_po(position, translation).as_str())?;
                     if position == 0 && !reuse_header {
                         // Choose one translated header, never a last-response-wins merge.
                         catalog.metadata = subset.metadata.clone();
@@ -1042,6 +1042,33 @@ fn po_string(catalog: &rspolib::POFile) -> String {
     output
 }
 
+fn po_entry_id(entry: &rspolib::POEntry) -> (&Option<String>, &str) {
+    (&entry.msgctxt, entry.msgid.as_str())
+}
+
+/// Models sometimes return a single-entry unit with neighboring entries or a
+/// repeated header block. Keep the one active entry whose msgctxt and msgid
+/// match the source unit; with no match, or a repeated match, leave the output
+/// unchanged so the entry count check still rejects it.
+fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
+    let Ok(source) = parse_po(source) else {
+        return false;
+    };
+    let mut active = source.entries.iter().filter(|e| !e.obsolete);
+    let (Some(wanted), None) = (active.next(), active.next()) else {
+        return false;
+    };
+    let id = po_entry_id(wanted);
+    let returned = catalog.entries.iter().filter(|e| !e.obsolete);
+    if returned.clone().count() < 2 || returned.filter(|e| po_entry_id(e) == id).count() != 1 {
+        return false;
+    }
+    catalog
+        .entries
+        .retain(|e| e.obsolete || po_entry_id(e) == id);
+    true
+}
+
 fn po_has_plural(catalog: &rspolib::POFile) -> bool {
     catalog
         .entries
@@ -1085,10 +1112,24 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
         .iter()
         .filter(|e| !e.obsolete)
         .collect::<Vec<_>>();
-    ensure!(
-        original.len() == translated.len(),
-        "gettext active entry count changed"
-    );
+    // Diagnose with counts and source msgid hashes only, never translated text.
+    ensure!(original.len() == translated.len(), {
+        let hashes = original
+            .iter()
+            .take(3)
+            .map(|e| blake3::hash(e.msgid.as_bytes()).to_hex()[..12].to_owned())
+            .collect::<Vec<_>>();
+        let matching = translated
+            .iter()
+            .filter(|t| original.iter().any(|o| po_entry_id(o) == po_entry_id(t)))
+            .count();
+        format!(
+            "gettext active entry count changed: expected {}, got {} ({matching} matching source msgctxt/msgid; source msgid blake3 {})",
+            original.len(),
+            translated.len(),
+            hashes.join(",")
+        )
+    });
     for (index, (source, target)) in original.iter().zip(&translated).enumerate() {
         let occurrences = source.occurrences == target.occurrences
             || (!strict_occurrences
