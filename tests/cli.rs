@@ -4997,3 +4997,99 @@ msgstr ""
         }
     }
 }
+
+#[test]
+fn gettext_zero_entry_responses_report_their_shape_without_translated_text() {
+    // Units 1, 22, 188 and 200 of Tuist's dashboard_cache.pot came back from
+    // the model with no active entry ("expected 1, got 0") on 0.1.43.
+    let pot = r#"msgid ""
+msgstr ""
+
+#: lib/tuist_web/live/cache_live.ex:10
+#, elixir-autogen, elixir-format
+msgid "%{duplicates_count} duplicates"
+msgstr ""
+
+#: lib/tuist_web/live/cache_live.ex:20
+#, elixir-autogen, elixir-format
+msgid "Bundle"
+msgstr ""
+
+#: lib/tuist_web/live/cache_live.ex:30
+#, elixir-autogen, elixir-format
+msgid "Reason"
+msgstr ""
+
+#: lib/tuist_web/live/cache_live.ex:40
+#, elixir-autogen, elixir-format
+msgid "The module's own reported inputs stayed the same, but a dependency or external package hash changed."
+msgstr ""
+"#;
+    let header =
+        "msgid \"\"\nmsgstr \"Language: zh_Hans\\nPlural-Forms: nplurals=1; plural=0;\\n\"\n";
+    // (response for "Reason", expected shape; None means accepted)
+    let obsolete = format!("{header}\n#~ msgid \"Reason\"\n#~ msgstr \"原因\"\n");
+    for (reply, shape) in [
+        (
+            format!("{header}\n#: lib/tuist_web/live/cache_live.ex:30\n#, elixir-autogen, elixir-format\nmsgid \"Reason\"\nmsgstr \"原因\"\n"),
+            None,
+        ),
+        (
+            header.to_owned(),
+            Some(format!("response shape: {} bytes, 2 header fields, 0 obsolete entries, 1 msgid lines, 1 msgstr lines, 0 comment lines", header.len())),
+        ),
+        (
+            obsolete.clone(),
+            Some(format!("response shape: {} bytes, 2 header fields, 1 obsolete entries, 1 msgid lines, 1 msgstr lines, 2 comment lines", obsolete.len())),
+        ),
+        (
+            "msgid \"\"\nmsgstr \"原因\"\n".to_owned(),
+            Some("0 header fields, 0 obsolete entries, 1 msgid lines, 1 msgstr lines, 0 comment lines".to_owned()),
+        ),
+        (
+            String::new(),
+            Some("response shape: 0 bytes, 0 header fields, 0 obsolete entries, 0 msgid lines".to_owned()),
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard_cache.pot': 'zh_Hans.po'}\ntargets: [zh_Hans]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard_cache.pot", pot);
+        let bad = reply.clone();
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    if catalog.entries[0].msgid == "Reason" {
+                        return bad.clone();
+                    }
+                    catalog.metadata.insert("Language".into(), "zh_Hans".into());
+                    let entry = &mut catalog.entries[0];
+                    entry.msgstr = Some(format!("译 {}", entry.msgid));
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        match shape {
+            None => {
+                success(result);
+            }
+            Some(shape) => {
+                assert!(!result.status.success(), "accepted {reply:?}");
+                assert!(
+                    stderr.contains("invalid translation unit 3: gettext active entry count changed: expected 1, got 0 (0 matching")
+                        && stderr.contains(&shape),
+                    "{reply:?}: {stderr}"
+                );
+                assert!(!stderr.contains("原因"), "leaked translated text: {stderr}");
+                assert!(!root.path().join("zh_Hans.po").exists());
+            }
+        }
+    }
+}

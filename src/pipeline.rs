@@ -304,7 +304,14 @@ pub fn translate(
                                 ) {
                                     Ok(text) => translated[*index] = Some(text),
                                     Err(error) => {
-                                        invalid.get_or_insert(error);
+                                        // Describe a zero-entry PO reply from its raw text, without the text.
+                                        let shape = locks::is_po(&item.source)
+                                            .then(|| crate::document::po_zero_entry_shape(&text))
+                                            .flatten();
+                                        invalid.get_or_insert(match shape {
+                                            Some(shape) => anyhow::anyhow!("{error:#}; {shape}"),
+                                            None => error,
+                                        });
                                     }
                                 }
                             }

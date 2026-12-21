@@ -1069,6 +1069,32 @@ fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
     true
 }
 
+/// Describe a raw unit response that parses with no active entries, using
+/// sizes and line counts only, never its text. Distinguishes a header-only
+/// reply, an obsoleted (#~) entry, a dropped msgid read as the header, and an
+/// empty or comment-only reply.
+pub fn po_zero_entry_shape(output: &str) -> Option<String> {
+    let catalog = parse_po(output).ok()?;
+    if catalog.entries.iter().any(|e| !e.obsolete) {
+        return None;
+    }
+    let lines = |prefix: &str| {
+        output
+            .lines()
+            .filter(|line| line.trim_start().starts_with(prefix))
+            .count()
+    };
+    Some(format!(
+        "response shape: {} bytes, {} header fields, {} obsolete entries, {} msgid lines, {} msgstr lines, {} comment lines",
+        output.len(),
+        catalog.metadata.len(),
+        catalog.entries.iter().filter(|e| e.obsolete).count(),
+        lines("msgid"),
+        lines("msgstr"),
+        lines("#"),
+    ))
+}
+
 fn po_has_plural(catalog: &rspolib::POFile) -> bool {
     catalog
         .entries
