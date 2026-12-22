@@ -5093,3 +5093,77 @@ msgstr ""
         }
     }
 }
+
+#[test]
+fn token_mismatch_feedback_names_repeated_and_missing_source_tokens_only() {
+    // Unit 40 of Tuist's test-code-coverage/elixir.md (also unit 29 of
+    // generated-xcode-project.md). Its yue_Hant and ja translations kept
+    // failing with "0 missing, 1 unexpected protected tokens".
+    let sentence = "By default, a job is skipped when one it depends on failed or was skipped. `!cancelled()` runs it anyway: failed tests still reported their coverage. Prefer it to `always()`, which also completes the commit of a cancelled workflow before all of its tests ran. On other CI providers, set the job to run whatever the result of the test jobs.";
+    // (rewrite of the first attempt, retries, expected detail, text that must not leak)
+    for (mutation, retries, detail, private) in [
+        // Replacing the pronoun with the code span repeats a source token.
+        (
+            "Prefer `!cancelled()` to",
+            1,
+            "repeated more often than in the source: \"`!cancelled()`\" (source 1, translation 2)",
+            None,
+        ),
+        (
+            "Prefer it to `always()` or `failure()`",
+            0,
+            "(0 missing, 1 unexpected protected tokens); 1 not present in the source: remove them",
+            Some("failure()"),
+        ),
+        (
+            "Prefer it to always()",
+            0,
+            "(1 missing, 0 unexpected protected tokens); missing: \"`always()`\" (source 1, translation 0)",
+            None,
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            &format!("---\nsources: {{'en.md': 'yue_Hant.md'}}\ntargets: [yue_Hant]\nretries: {retries}\n---\n"),
+        );
+        write(root.path(), "en.md", &format!("{sentence}\n"));
+        let provider = Provider::new(move |units, index| {
+            units
+                .iter()
+                .map(|unit| {
+                    if index == 0 {
+                        unit.replace("Prefer it to `always()`", mutation)
+                    } else {
+                        // The repair request shields code as markers; keep them once.
+                        unit.clone()
+                    }
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        if retries > 0 {
+            success(result);
+            let requests = provider.requests.lock().unwrap();
+            let feedback = requests[1]["messages"][2]["content"].as_str().unwrap();
+            assert!(feedback.contains(detail), "{feedback}");
+            assert!(stderr.contains(detail), "{stderr}");
+            assert_eq!(
+                fs::read_to_string(root.path().join("yue_Hant.md")).unwrap(),
+                format!("{sentence}\n")
+            );
+        } else {
+            assert!(!result.status.success(), "accepted {mutation}");
+            assert!(
+                stderr.contains(&format!("invalid translation unit 1: translation changed placeholders, code, or URLs {detail}")),
+                "{stderr}"
+            );
+            if let Some(private) = private {
+                assert!(!stderr.contains(private), "{stderr}");
+            }
+            assert!(!root.path().join("yue_Hant.md").exists());
+        }
+    }
+}

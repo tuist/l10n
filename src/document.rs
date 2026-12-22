@@ -1648,9 +1648,49 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
         .iter()
         .map(|(token, count)| count.saturating_sub(*expected.get(token).unwrap_or(&0)))
         .sum();
-    ensure!(
-        expected == actual,
-        "translation changed placeholders, code, or URLs ({missing} missing, {unexpected} unexpected protected tokens); copy source tokens exactly and remove tokens not present in the source"
+    if expected == actual {
+        return Ok(());
+    }
+    // Name only tokens that come from the source; a token the model invented
+    // is untrusted output and is only counted.
+    let compare = |token: &String, source: usize, translation: usize| {
+        format!("{token:?} (source {source}, translation {translation})")
+    };
+    let mut hint = format!(
+        "translation changed placeholders, code, or URLs ({missing} missing, {unexpected} unexpected protected tokens)"
     );
-    Ok(())
+    let absent = expected
+        .iter()
+        .filter_map(|(token, &count)| {
+            let found = *actual.get(token).unwrap_or(&0);
+            (found < count).then(|| compare(token, count, found))
+        })
+        .collect::<Vec<_>>();
+    if !absent.is_empty() {
+        hint.push_str(&format!("; missing: {}", absent.join(", ")));
+    }
+    let repeated = actual
+        .iter()
+        .filter_map(|(token, &found)| {
+            let count = *expected.get(token)?;
+            (found > count).then(|| compare(token, count, found))
+        })
+        .collect::<Vec<_>>();
+    if !repeated.is_empty() {
+        hint.push_str(&format!(
+            "; repeated more often than in the source: {}; use each exactly as often as the source and refer back to it with words",
+            repeated.join(", ")
+        ));
+    }
+    let foreign: usize = actual
+        .iter()
+        .filter(|(token, _)| !expected.contains_key(*token))
+        .map(|(_, count)| count)
+        .sum();
+    if foreign > 0 {
+        hint.push_str(&format!(
+            "; {foreign} not present in the source: remove them"
+        ));
+    }
+    bail!("{hint}; copy source tokens exactly")
 }
