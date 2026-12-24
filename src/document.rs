@@ -1574,20 +1574,27 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     let mut actual = tokens(output);
     // A whole word after a percentage ("90% a menos", "25% la capacidad") or
     // after a prefix zero-percentage ("%0 olarak", "%0 ile", "%0 değildir") also
-    // looks like printf. Only disambiguate values used as prose in the source.
-    // If that value also occurs inside a protected token, keep it ambiguous:
-    // prose must never stand in for a missing printf argument, code, or URL.
-    let percentages = Regex::new(r"([0-9]+(?:[.,][0-9]+)?)[ \t]*%")?;
+    // looks like printf, and so does a one-letter word after an interpolated
+    // percentage ("%{threshold}% w okresie"). Only disambiguate values used as
+    // prose in the source. If that value also occurs inside another protected
+    // token, keep it ambiguous: prose must never stand in for a missing printf
+    // argument, code, or URL.
+    // The sign must not open the next interpolation ("%{symbol} %{threshold}").
+    let percentages = Regex::new(r"([0-9]+(?:[.,][0-9]+)?|%\{[^{}\n]+\})[ \t]*(%)(?:[^{]|$)")?;
     let prefix_percentages = Regex::new(r"%[ \t]*([0-9]+(?:[.,][0-9]+)?)")?;
     let mut prose_percentages = BTreeMap::new();
     for percentage in percentages
         .captures_iter(source)
         .chain(prefix_percentages.captures_iter(source))
     {
-        let range = percentage.get(0).unwrap().range();
-        let prose = !expected
-            .iter()
-            .any(|(token, _)| token.start < range.end && range.start < token.end);
+        let range = percentage.get(0).unwrap().start()
+            ..percentage
+                .get(2)
+                .map_or(percentage.get(0).unwrap().end(), |sign| sign.end());
+        let value = percentage.get(1).unwrap().range();
+        let prose = !expected.iter().any(|(token, _)| {
+            *token != value && token.start < range.end && range.start < token.end
+        });
         let allowed = prose_percentages
             .entry(percentage[1].to_owned())
             .or_insert(true);
@@ -1597,7 +1604,7 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
         if prose_percentages.get(&percentage[1]) != Some(&true) {
             continue;
         }
-        let percent = percentage.get(0).unwrap().end() - 1;
+        let percent = percentage.get(2).unwrap().start();
         actual.retain(|(range, token)| {
             !(range.start == percent
                 && token.starts_with("% ")

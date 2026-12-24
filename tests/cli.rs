@@ -3174,7 +3174,11 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
         "#, elixir-autogen, elixir-format\nmsgid \"%{share}%% of runs over %{days} days\"\nmsgstr \"\"\n",
         // Exact Tuist dashboard_projects.pot entry, ja unit 648 in run 51533777659.
         "#, elixir-autogen, elixir-format\nmsgid \"1 affected dependency\"\nmsgid_plural \"%{count} affected dependencies\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n",
+        // Exact Tuist dashboard_projects.pot entry, pl unit 214 in run 51673989638.
+        "#, elixir-autogen, elixir-format\nmsgid \"When flakiness rate %{symbol} %{threshold}% over %{window}\"\nmsgstr \"\"\n",
     ];
+    let polish =
+        "nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);";
     let japanese = "nplurals=1; plural=0;";
     let french = "nplurals=2; plural=(n > 1);";
     let arabic = "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);";
@@ -3278,6 +3282,37 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
             ],
             false,
         ),
+        // A one-letter word after a source percentage is prose ("% w okresie"),
+        // with or without a space before the sign; the first is Tuist's pl output.
+        (
+            "pl",
+            polish,
+            3,
+            vec!["Gdy wskaźnik niestabilności %{symbol} %{threshold}% w okresie %{window}".into()],
+            true,
+        ),
+        (
+            "pl",
+            polish,
+            3,
+            vec!["Gdy wskaźnik niestabilności %{symbol} %{threshold} % w okresie %{window}".into()],
+            true,
+        ),
+        // Only after the value the source uses as a percentage.
+        (
+            "pl",
+            polish,
+            3,
+            vec!["Gdy wskaźnik niestabilności %{symbol}% w okresie %{threshold} %{window}".into()],
+            false,
+        ),
+        (
+            "pl",
+            polish,
+            3,
+            vec!["Gdy wskaźnik niestabilności %{symbol} % w okresie %{window}".into()],
+            false,
+        ),
         // A form for exactly n=1 may follow the singular or keep the count.
         (
             "es",
@@ -3345,7 +3380,7 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
         if valid {
             success(result);
             let entry = rspolib::pofile(output.as_str()).unwrap().entries[0].clone();
-            if pot != 1 {
+            if entry.msgid_plural.is_some() {
                 assert_eq!(entry.msgstr_plural, expected);
             } else {
                 assert_eq!(entry.msgstr.unwrap(), expected[0]);
