@@ -1200,13 +1200,15 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
             );
             let singles = plural_singles(forms, count);
             for (index, value) in entry.msgstr_plural.iter().enumerate() {
-                let source = if index == 0 { &entry.msgid } else { plural };
                 // Like msgfmt -c, a form selected for exactly one n ("one",
-                // Arabic "zero" and "two") may omit the count, and only it.
+                // Arabic "zero" and "two") may omit the count and follow the
+                // singular msgid, and only it. Every other form, including
+                // form 0 under nplurals=1 or plural=(n > 1), covers several
+                // counts and must keep msgid_plural's tokens.
                 if singles[index] && !value.contains("%{count}") {
-                    validate_tokens(&source.replace("%{count}", ""), value)?;
+                    validate_tokens(&entry.msgid.replace("%{count}", ""), value)?;
                 } else {
-                    validate_tokens(source, value)?;
+                    validate_tokens(plural, value)?;
                 }
             }
         } else {

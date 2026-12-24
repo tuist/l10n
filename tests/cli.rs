@@ -3172,7 +3172,11 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
     let pots = [
         "#, elixir-autogen, elixir-format\nmsgid \"Kura disk claim lowered to %{claim}. %{count} running instance keeps its cache and evicts down to the new budget.\"\nmsgid_plural \"Kura disk claim lowered to %{claim}. %{count} running instances keep their caches and evict down to the new budget.\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n",
         "#, elixir-autogen, elixir-format\nmsgid \"%{share}%% of runs over %{days} days\"\nmsgstr \"\"\n",
+        // Exact Tuist dashboard_projects.pot entry, ja unit 648 in run 51533777659.
+        "#, elixir-autogen, elixir-format\nmsgid \"1 affected dependency\"\nmsgid_plural \"%{count} affected dependencies\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n",
     ];
+    let japanese = "nplurals=1; plural=0;";
+    let french = "nplurals=2; plural=(n > 1);";
     let arabic = "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5);";
     let spanish = "nplurals=2; plural=(n != 1);";
     let counted = "خفّضت مطالبة قرص Kura إلى %{claim}. تحتفظ %{count} مشغّلات بذواكرها المؤقتة.";
@@ -3239,6 +3243,72 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
             vec!["%{share}%% de ejecuciones recientes".into()],
             false,
         ),
+        // Forms that cover several n follow msgid_plural, whatever their index.
+        (
+            "ja",
+            japanese,
+            2,
+            vec!["%{count} 件の影響を受ける依存関係".into()],
+            true,
+        ),
+        (
+            "ja",
+            japanese,
+            2,
+            vec!["1 件の影響を受ける依存関係".into()],
+            false,
+        ),
+        (
+            "fr",
+            french,
+            2,
+            vec![
+                "%{count} dépendance affectée".into(),
+                "%{count} dépendances affectées".into(),
+            ],
+            true,
+        ),
+        (
+            "fr",
+            french,
+            2,
+            vec![
+                "1 dépendance affectée".into(),
+                "%{count} dépendances affectées".into(),
+            ],
+            false,
+        ),
+        // A form for exactly n=1 may follow the singular or keep the count.
+        (
+            "es",
+            spanish,
+            2,
+            vec![
+                "1 dependencia afectada".into(),
+                "%{count} dependencias afectadas".into(),
+            ],
+            true,
+        ),
+        (
+            "es",
+            spanish,
+            2,
+            vec![
+                "%{count} dependencia afectada".into(),
+                "%{count} dependencias afectadas".into(),
+            ],
+            true,
+        ),
+        (
+            "es",
+            spanish,
+            2,
+            vec![
+                "1 dependencia afectada".into(),
+                "Dependencias afectadas".into(),
+            ],
+            false,
+        ),
     ] {
         let root = TempDir::new().unwrap();
         write(
@@ -3275,7 +3345,7 @@ fn gettext_single_value_plural_forms_may_omit_count_and_percent_escapes_stay() {
         if valid {
             success(result);
             let entry = rspolib::pofile(output.as_str()).unwrap().entries[0].clone();
-            if pot == 0 {
+            if pot != 1 {
                 assert_eq!(entry.msgstr_plural, expected);
             } else {
                 assert_eq!(entry.msgstr.unwrap(), expected[0]);
