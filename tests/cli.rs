@@ -5200,7 +5200,7 @@ msgstr ""
 }
 
 #[test]
-fn token_mismatch_feedback_names_repeated_and_missing_source_tokens_only() {
+fn token_mismatch_feedback_names_tokens_and_logs_name_source_tokens_only() {
     // Unit 40 of Tuist's test-code-coverage/elixir.md (also unit 29 of
     // generated-xcode-project.md). Its yue_Hant and ja translations kept
     // failing with "0 missing, 1 unexpected protected tokens".
@@ -5213,6 +5213,13 @@ fn token_mismatch_feedback_names_repeated_and_missing_source_tokens_only() {
             1,
             "repeated more often than in the source: \"`!cancelled()`\" (source 1, translation 2)",
             None,
+        ),
+        // An invented token is named only to the model that wrote it.
+        (
+            "Prefer it to `always()` or `failure()`",
+            1,
+            "(0 missing, 1 unexpected protected tokens); 1 not present in the source: remove them",
+            Some("failure()"),
         ),
         (
             "Prefer it to `always()` or `failure()`",
@@ -5253,8 +5260,16 @@ fn token_mismatch_feedback_names_repeated_and_missing_source_tokens_only() {
             success(result);
             let requests = provider.requests.lock().unwrap();
             let feedback = requests[1]["messages"][2]["content"].as_str().unwrap();
-            assert!(feedback.contains(detail), "{feedback}");
             assert!(stderr.contains(detail), "{stderr}");
+            if let Some(private) = private {
+                assert!(
+                    feedback.contains(&format!("1 not present in the source: \"`{private}`\" (translation 1); remove them")),
+                    "{feedback}"
+                );
+                assert!(!stderr.contains(private), "{stderr}");
+            } else {
+                assert!(feedback.contains(detail), "{feedback}");
+            }
             assert_eq!(
                 fs::read_to_string(root.path().join("yue_Hant.md")).unwrap(),
                 format!("{sentence}\n")

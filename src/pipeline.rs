@@ -396,7 +396,7 @@ pub fn translate(
                         );
                         batch_size = retry_batch_size;
                     }
-                    feedback = Some(format!("{error:#}"));
+                    feedback = Some(crate::document::retry_feedback(&error));
                     eprintln!(
                         "Retrying {} after validation/provider failure ({}/{}): {error:#}",
                         item.output,

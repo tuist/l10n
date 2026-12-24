@@ -1691,15 +1691,56 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
             repeated.join(", ")
         ));
     }
-    let foreign: usize = actual
+    let foreign = actual
         .iter()
         .filter(|(token, _)| !expected.contains_key(*token))
-        .map(|(_, count)| count)
-        .sum();
-    if foreign > 0 {
-        hint.push_str(&format!(
-            "; {foreign} not present in the source: remove them"
+        .collect::<Vec<_>>();
+    let mut feedback = hint.clone();
+    let count: usize = foreign.iter().map(|(_, count)| **count).sum();
+    if count > 0 {
+        hint.push_str(&format!("; {count} not present in the source: remove them"));
+        let named = foreign
+            .iter()
+            .map(|(token, count)| format!("{token:?} (translation {count})"))
+            .collect::<Vec<_>>();
+        feedback.push_str(&format!(
+            "; {count} not present in the source: {}; remove them",
+            named.join(", ")
         ));
     }
-    bail!("{hint}; copy source tokens exactly")
+    Err(TokenMismatch {
+        summary: format!("{hint}; copy source tokens exactly"),
+        feedback: format!("{feedback}; copy source tokens exactly"),
+    }
+    .into())
+}
+
+/// A protected-token mismatch. Errors and logs show `summary`, which only
+/// counts tokens the model invented; retry feedback goes back to the model
+/// that wrote them and also names them.
+#[derive(Debug)]
+struct TokenMismatch {
+    summary: String,
+    feedback: String,
+}
+
+impl std::fmt::Display for TokenMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl std::error::Error for TokenMismatch {}
+
+/// The error as `{:#}` shows it, with token mismatches in their model-only form.
+pub fn retry_feedback(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(|cause| {
+            cause
+                .downcast_ref::<TokenMismatch>()
+                .map_or_else(|| cause.to_string(), |mismatch| mismatch.feedback.clone())
+        })
+        .collect::<Vec<_>>()
+        .join(": ")
 }
