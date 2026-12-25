@@ -1049,7 +1049,11 @@ fn po_entry_id(entry: &rspolib::POEntry) -> (&Option<String>, &str) {
 /// Models sometimes return a single-entry unit with neighboring entries or a
 /// repeated header block. Keep the one active entry whose msgctxt and msgid
 /// match the source unit; with no match, or a repeated match, leave the output
-/// unchanged so the entry count check still rejects it.
+/// unchanged so the entry count check still rejects it. Models also retype a
+/// no-break or other Unicode space in the source keys as a plain space; those
+/// keys are echoed, never written, so restore the source's exact keys when
+/// they differ only in which whitespace character they use. Returns whether
+/// the catalog changed.
 fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
     let Ok(source) = parse_po(source) else {
         return false;
@@ -1058,10 +1062,35 @@ fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
     let (Some(wanted), None) = (active.next(), active.next()) else {
         return false;
     };
+    let spaces = |text: &str| -> String {
+        text.chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .collect()
+    };
+    let key = |e: &rspolib::POEntry| {
+        (
+            e.msgctxt.as_deref().map(spaces),
+            spaces(&e.msgid),
+            e.msgid_plural.as_deref().map(spaces),
+        )
+    };
+    let mut restored = false;
+    for entry in catalog.entries.iter_mut().filter(|e| !e.obsolete) {
+        if key(entry) == key(wanted)
+            && (entry.msgctxt != wanted.msgctxt
+                || entry.msgid != wanted.msgid
+                || entry.msgid_plural != wanted.msgid_plural)
+        {
+            entry.msgctxt = wanted.msgctxt.clone();
+            entry.msgid = wanted.msgid.clone();
+            entry.msgid_plural = wanted.msgid_plural.clone();
+            restored = true;
+        }
+    }
     let id = po_entry_id(wanted);
     let returned = catalog.entries.iter().filter(|e| !e.obsolete);
     if returned.clone().count() < 2 || returned.filter(|e| po_entry_id(e) == id).count() != 1 {
-        return false;
+        return restored;
     }
     catalog
         .entries
@@ -1193,12 +1222,39 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
         );
         if let Some(plural) = &entry.msgid_plural {
             let count = nplurals.context("plural catalog requires a Plural-Forms header")?;
-            ensure!(
-                count > 0 && entry.msgstr_plural.len() == count,
-                "gettext plural count mismatch: Plural-Forms requires {count} msgstr[] forms, got {}",
-                entry.msgstr_plural.len()
-            );
+            ensure!(count > 0 && entry.msgstr_plural.len() == count, {
+                // Header-derived only: say which forms exist and what form 0 covers.
+                let forms_hint = match count {
+                    0 => "the catalog's Plural-Forms header declares no forms".to_owned(),
+                    1 => "this language has one plural form: write only msgstr[0], which is shown for every count and follows msgid_plural, keeping all its tokens".to_owned(),
+                    _ => format!("write exactly msgstr[0] to msgstr[{}]", count - 1),
+                };
+                format!(
+                    "gettext plural count mismatch: Plural-Forms requires {count} msgstr[] forms, got {}; {forms_hint}",
+                    entry.msgstr_plural.len()
+                )
+            });
             let singles = plural_singles(forms, count);
+            // Name the form and the counts it shows; only the header decides them.
+            let covers = |index: usize| {
+                let ns = (0..1000)
+                    .filter(|&n| eval_plural_expression(forms, count, n) == Some(index))
+                    .take(4)
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>();
+                if ns.is_empty() {
+                    format!("msgstr[{index}] follows msgid_plural")
+                } else if singles[index] {
+                    format!("msgstr[{index}] is shown only for n = {}; it follows msgid, or msgid_plural when it keeps %{{count}}", ns[0])
+                } else {
+                    let ns = if ns.len() > 3 {
+                        format!("{}, …", ns[..3].join(", "))
+                    } else {
+                        ns.join(", ")
+                    };
+                    format!("msgstr[{index}] is shown for several counts (n = {ns}), so it follows msgid_plural and keeps all its tokens")
+                }
+            };
             for (index, value) in entry.msgstr_plural.iter().enumerate() {
                 // Like msgfmt -c, a form selected for exactly one n ("one",
                 // Arabic "zero" and "two") may omit the count and follow the
@@ -1206,10 +1262,11 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
                 // form 0 under nplurals=1 or plural=(n > 1), covers several
                 // counts and must keep msgid_plural's tokens.
                 if singles[index] && !value.contains("%{count}") {
-                    validate_tokens(&entry.msgid.replace("%{count}", ""), value)?;
+                    validate_tokens(&entry.msgid.replace("%{count}", ""), value)
                 } else {
-                    validate_tokens(plural, value)?;
+                    validate_tokens(plural, value)
                 }
+                .with_context(|| covers(index))?;
             }
         } else {
             validate_tokens(

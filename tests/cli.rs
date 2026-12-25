@@ -5287,3 +5287,89 @@ fn token_mismatch_feedback_names_tokens_and_logs_name_source_tokens_only() {
         }
     }
 }
+
+#[test]
+fn gettext_units_restore_retyped_source_spaces_and_name_plural_forms_in_feedback() {
+    // Exact Tuist dashboard_sandboxes.pot entry 282 and dashboard_runners.pot
+    // entry 315 at 381620e, with Tuist's ar and tr headers. ar/es retyped the
+    // no-break space in the msgid; tr kept dropping %{count} from msgstr[0].
+    let nbsp = "#, elixir-autogen, elixir-format\nmsgid \"Booting the simulator… %{seconds}\u{a0}s\"\nmsgstr \"\"\n";
+    let plural = "#, elixir-autogen, elixir-format\nmsgid \"The runner's machine ran out of memory, and the system stopped a process to free it.\"\nmsgid_plural \"The runner's machine ran out of memory, and the system stopped %{count} processes to free it.\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n";
+    let vcpu = "#, elixir-autogen, elixir-format\nmsgid \"%{memory} GB · %{count} guaranteed vCPU\"\nmsgid_plural \"%{memory} GB · %{count} guaranteed vCPUs\"\nmsgstr[0] \"\"\nmsgstr[1] \"\"\n";
+    let turkish = "nplurals=2; plural=(n>1);";
+    let georgian = "nplurals=1; plural=0;";
+    let vcpus = "%{memory} GB · %{count} გარანტირებული vCPU";
+    // (pot, Plural-Forms, msgid rewrite, first msgstrs, retried msgstrs, error or feedback detail)
+    let one = "Çalıştırıcının belleği doldu ve sistem bir işlemi durdurdu.";
+    let counted = "Çalıştırıcının belleği doldu ve sistem %{count} işlemi durdurdu.";
+    for (pot, forms, rewrite, first, retried, detail) in [
+        // A plain space for the no-break space is the same source key.
+        (nbsp, turkish, Some(("\u{a0}", " ")), vec!["Simülatör başlatılıyor… %{seconds} sn"], None, None),
+        // Words, not whitespace: still a changed msgid.
+        (nbsp, turkish, Some(("Booting", "Starting")), vec!["Simülatör başlatılıyor… %{seconds} sn"], None, Some("field msgid changed")),
+        // Restored keys never excuse a changed translation.
+        (nbsp, turkish, Some(("\u{a0}", " ")), vec!["Simülatör başlatılıyor…"], None, Some("protected tokens")),
+        // Form 0 shows n = 0 and 1 under plural=(n>1); the retry says so.
+        (plural, turkish, None, vec![one, counted], Some(vec![counted, counted]), Some("msgstr[0] is shown for several counts (n = 0, 1), so it follows msgid_plural and keeps all its tokens")),
+        (plural, turkish, None, vec![one, counted], None, Some("msgstr[0] is shown for several counts (n = 0, 1)")),
+        // dashboard_sandboxes.pot entry 256 under ka's one-form header.
+        (vcpu, georgian, None, vec![vcpus, vcpus], Some(vec![vcpus]), Some("Plural-Forms requires 1 msgstr[] forms, got 2; this language has one plural form: write only msgstr[0]")),
+    ] {
+        let root = TempDir::new().unwrap();
+        let retries = usize::from(retried.is_some());
+        write(
+            root.path(),
+            "L10N.md",
+            &format!("---\nsources: {{'dashboard.pot': 'tr.po'}}\ntargets: [tr]\nretries: {retries}\n---\n"),
+        );
+        write(root.path(), "dashboard.pot", &format!("msgid \"\"\nmsgstr \"\"\n\n{pot}"));
+        let existing = format!("msgid \"\"\nmsgstr \"Language: tr\\nPlural-Forms: {forms}\\n\"\n");
+        write(root.path(), "tr.po", &existing);
+        let attempts = [first.clone(), retried.clone().unwrap_or_default()];
+        let provider = Provider::new(move |units, call| {
+            units
+                .iter()
+                .map(|unit| {
+                    let unit = match rewrite {
+                        Some((from, to)) => unit.replace(from, to),
+                        None => unit.clone(),
+                    };
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    let entry = &mut catalog.entries[0];
+                    let msgstrs = &attempts[call.min(1)];
+                    if entry.msgid_plural.is_some() {
+                        entry.msgstr_plural = msgstrs.iter().map(|s| s.to_string()).collect();
+                    } else {
+                        entry.msgstr = Some(msgstrs[0].to_owned());
+                    }
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        let output = fs::read_to_string(root.path().join("tr.po")).unwrap();
+        match (retried.is_some(), detail) {
+            (false, None) => {
+                success(result);
+                let entry = rspolib::pofile(output.as_str()).unwrap().entries[0].clone();
+                assert_eq!(entry.msgid, "Booting the simulator… %{seconds}\u{a0}s");
+                assert_eq!(entry.msgstr.unwrap(), first[0]);
+            }
+            (true, Some(detail)) => {
+                success(result);
+                let requests = provider.requests.lock().unwrap();
+                let feedback = requests[1]["messages"][2]["content"].as_str().unwrap();
+                assert!(feedback.contains(detail), "{feedback}");
+                let entry = rspolib::pofile(output.as_str()).unwrap().entries[0].clone();
+                assert_eq!(entry.msgstr_plural, retried.clone().unwrap());
+            }
+            (false, Some(detail)) => {
+                assert!(!result.status.success(), "accepted {first:?}");
+                assert!(stderr.contains(detail), "{stderr}");
+                assert_eq!(output, existing);
+            }
+            (true, None) => unreachable!(),
+        }
+    }
+}
