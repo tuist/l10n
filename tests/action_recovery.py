@@ -173,7 +173,7 @@ class RecoveryTest(unittest.TestCase):
                 checkout = self.fresh_checkout()
                 result = self.recover(checkout, check=False)
                 if conflict:
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((checkout / "de.txt").read_text(), main_output)
                     self.assertFalse((checkout / ".10n").exists())
                     self.assertEqual(self.command(checkout, "git", "status", "--porcelain").stdout, "")
@@ -605,6 +605,63 @@ class RecoveryTest(unittest.TestCase):
                 self.command(checkout, "git", "reset", "--quiet")
                 output.unlink()
 
+    def test_action_push_commits_routed_paths_onto_a_moved_branch(self):
+        checkout = self.fresh_checkout()
+        (checkout / ".l10n").mkdir()
+        (checkout / ".l10n/pending.json").write_text('{"retired_all": false, "paths": []}')
+        (self.root / "translation-output").touch()
+        env = dict(self.env, L10N_API_KEY="fixture-not-a-secret", L10N_USE_CACHE="false", L10N_JOBS="1",
+                   GITHUB_OUTPUT=str(self.root / "translation-output"))
+        self.command(checkout, "bash", "-eo", "pipefail", "-c", self.action_step("Translate changed content"), env=env)
+        # A workflow edit outside the routed paths, like Tuist's model frontmatter, stays local.
+        (checkout / "L10N.md").write_text((checkout / "L10N.md").read_text() + "\n# local only\n")
+        collected = self.root / "collected"
+        self.command(checkout, "bash", "-eo", "pipefail", "-c", self.action_step("Collect translated paths"),
+                     env=dict(env, GITHUB_OUTPUT=str(collected)))
+        paths = "\n".join(collected.read_text().splitlines()[1:-1])
+        # Main moves while the run translates; the shallow checkout must rebase onto it.
+        self.write("other.txt", "unrelated\n")
+        self.git("add", "other.txt")
+        self.commit("unrelated change on main")
+        self.git("push", "--quiet", "origin", "main")
+        moved = self.git("rev-parse", "HEAD")
+
+        def push():
+            output = self.root / "push-output"
+            output.unlink(missing_ok=True)
+            output.touch()
+            result = self.command(checkout, "bash", "-eo", "pipefail", "-c", self.action_step("Push translations"),
+                                  env=dict(self.env, L10N_PATHS=paths, GITHUB_OUTPUT=str(output)), check=False)
+            return result, output.read_text()
+
+        result, output = push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        remote = lambda *args: self.command(self.root, "git", "--git-dir", str(self.remote), *args).stdout.strip()
+        head = remote("rev-parse", "main")
+        self.assertEqual(output, f"commit-sha={head}\n")
+        self.assertEqual(remote("rev-parse", "main^"), moved)
+        self.assertEqual(remote("log", "-1", "--format=%s", "main"), "chore(l10n): update translations")
+        self.assertEqual(set(remote("diff", "--name-only", "main^", "main").split()), {"de.txt", ".10n/source.txt/de.lock"})
+        self.assertEqual(remote("show", "main:de.txt"), self.source.replace("Hello", "Hallo").strip())
+        self.assertIn("L10N.md", self.command(checkout, "git", "status", "--porcelain").stdout)
+
+        # Nothing left to commit: no new commit and no output.
+        result, output = push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nothing to push", result.stdout)
+        self.assertEqual((output, remote("rev-parse", "main")), ("", head))
+
+        # A rejected push that is not a moved branch fails at once and names credentials.
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        remote("config", "core.hooksPath", str(hook.parent))
+        (checkout / "de.txt").write_text("Manually routed change\n")
+        result, output = push()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("credentials may push", result.stdout)
+        self.assertEqual((output, remote("rev-parse", "main")), ("", head))
+
     def test_action_collects_thousands_of_paths_in_few_exact_pathspecs(self):
         # Tuist's run 51980519771 changed about 4,800 outputs and locks, and
         # create-pull-request could not start with them in one 470 KB input.
@@ -709,7 +766,7 @@ class RecoveryTest(unittest.TestCase):
         before = len(self.calls)
         result = self.command(checkout, "l10n", "translate", "--checkpoint-branch", "l10n/translations",
                               env=dict(self.env, L10N_API_KEY="fixture-not-a-secret"), check=False)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("file checkpoint failed", result.stderr)
         self.assertIn("remote policy or hook rejected", result.stderr)
         self.assertNotIn("check repository write access", result.stderr)
@@ -754,7 +811,7 @@ class RecoveryTest(unittest.TestCase):
                 self.assertNotIn("example.invalid", result.stderr)
                 self.assertIn(f"HTTP {status}", result.stderr)
                 if status == 403:
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(attempts.read_text(), "1")
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -807,7 +864,7 @@ class RecoveryTest(unittest.TestCase):
                     self.assertEqual(len(paths), 1)
                     self.assertEqual(json.loads(self.command(checkout, "git", "show", f"{head}:{paths[0]}").stdout), record)
                 else:
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(self.command(checkout, "git", "ls-remote", "origin", "refs/heads/l10n/translations-checkpoints").stdout, "")
                     if index == 1:
                         self.assertRegex(result.stderr, r"stdout: \d+ bytes; stderr: \d+ bytes")

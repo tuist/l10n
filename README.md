@@ -72,6 +72,8 @@ jobs:
 
 Enable **Allow GitHub Actions to create and approve pull requests** in your repository's Actions settings. The action creates or updates one PR when translations change. Pin the action to a release commit for reproducible runs. Pass a GitHub App token through `token` if the translation PR needs to trigger other workflows.
 
+To skip the pull request and commit translations straight to the checked-out branch, set `push: 'true'`. The action commits only translation outputs and `.10n/` locks. If the branch moved during the run, it rebases and retries the push, and it fails on a conflict, because the next run translates from the newer commit. The checkout's credentials must be allowed to push to a protected branch. A common choice is a deploy key with write access, passed as `ssh-key` to `actions/checkout` and allowed to bypass the branch's rules. A deploy-key push starts the workflow again, and that run finds nothing to translate. Retired sources delete their translations on the branch too, so review renames before relying on this mode.
+
 The action checkpoints each validated translation, lock, and translation memory on `l10n/translations-checkpoints` (or `<branch>-checkpoints` for a custom branch). New commits can cancel older runs without losing completed files. The next run restores and revalidates that memory; only unfinished or changed work needs inference. Do not edit or delete the checkpoint branch manually.
 
 Recovery runs in the Rust CLI: `l10n recover`, `l10n checkpoint restore`, and `l10n translate --checkpoint-branch l10n/translations`. The action handles installation, GitHub caches, and the PR. Keep the action and CLI version on the same release.

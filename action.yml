@@ -25,10 +25,16 @@ inputs:
   branch:
     description: Dedicated automation branch; do not edit it manually
     default: l10n/translations
+  push:
+    description: Commit translations to the checked-out branch instead of opening a pull request; the checkout's credentials must be allowed to push to it
+    default: 'false'
 outputs:
   pull-request-url:
     description: Translation pull request URL
     value: ${{ steps.pr.outputs.pull-request-url }}
+  commit-sha:
+    description: Translation commit pushed to the checked-out branch when push is true; empty when nothing changed
+    value: ${{ steps.push.outputs.commit-sha }}
 runs:
   using: composite
   steps:
@@ -217,9 +223,11 @@ runs:
         # Use a random delimiter because these paths come from repository config.
         delimiter="L10N_PATHS_$(openssl rand -hex 16)"
         printf 'paths<<%s\n%s\n%s\n' "$delimiter" "$paths" "$delimiter" >> "$GITHUB_OUTPUT"
-    # Always run: create-pull-request also closes an obsolete PR when the tree matches main.
+    # In pull-request mode this always runs: create-pull-request also closes an
+    # obsolete PR when the tree matches main.
     - name: Create or update translation pull request
       id: pr
+      if: ${{ inputs.push != 'true' }}
       uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
       with:
         token: ${{ inputs.token }}
@@ -233,3 +241,50 @@ runs:
 
           Review the language changes and merge this PR to record the updated per-source translation locks.
           This branch is maintained by l10n; make terminology and voice corrections in L10N.md or L10N/<locale>.md.
+    # Commit only the routed paths, so other workspace changes (such as a
+    # model written into L10N.md) stay out. When the branch moved during the
+    # run, rebase and retry: locks record source hashes, so the next run
+    # retranslates anything that changed in the meantime.
+    - name: Push translations
+      id: push
+      if: ${{ inputs.push == 'true' }}
+      shell: bash
+      env:
+        L10N_PATHS: ${{ steps.translate.outputs.paths }}
+      run: |
+        branch="$(git symbolic-ref --quiet --short HEAD)" || {
+          echo "::error::push needs a branch checkout, not a detached HEAD"
+          exit 1
+        }
+        # Checkouts carry no identity; the rebase below recommits too.
+        export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'
+        export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+        export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+        mapfile -t paths <<< "$L10N_PATHS"
+        git add -A -- "${paths[@]}"
+        if git diff --cached --quiet; then
+          echo "Translations are up to date; nothing to push"
+          exit 0
+        fi
+        git -c core.hooksPath=/dev/null commit --quiet -m 'chore(l10n): update translations'
+        for attempt in 1 2 3 4 5; do
+          if git push --quiet origin "HEAD:refs/heads/$branch"; then
+            echo "Pushed $(git rev-parse HEAD) to $branch"
+            echo "commit-sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --quiet origin "$branch"
+          # Only a moved branch is worth retrying; anything else is permissions or protection.
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "::error::Could not push translations to $branch; check that the checkout's credentials may push to it"
+            exit 1
+          fi
+          if ! git rebase --quiet --autostash FETCH_HEAD; then
+            git rebase --abort
+            echo "::error::Translations conflict with newer commits on $branch; the next run translates from them"
+            exit 1
+          fi
+          sleep "$attempt"
+        done
+        echo "::error::$branch kept moving; gave up pushing translations after 5 attempts"
+        exit 1
