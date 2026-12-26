@@ -111,20 +111,6 @@ runs:
           # rather than just its waiting shell, before recovery is archived.
           exec l10n translate "${args[@]}" --checkpoint-branch "$L10N_BRANCH"
         fi
-    - name: Collect translated paths
-      id: translate
-      shell: bash
-      run: |
-        # Use a random delimiter because these paths come from repository config.
-        delimiter="L10N_PATHS_$(openssl rand -hex 16)"
-        {
-          echo "paths<<$delimiter"
-          jq -r '.paths[]' .l10n/pending.json
-          jq -r '.changed[]' .l10n/report.json
-          # Keep this input nonempty on a no-op: an empty add-paths stages everything.
-          echo '.10n/**/*.lock'
-          echo "$delimiter"
-        } >> "$GITHUB_OUTPUT"
     # hashFiles in a step condition can fail after cancellation, and a template
     # error aborts every later step. Check in a shell that cannot fail instead.
     # Never save an empty directory: it would shadow older memory on restore.
@@ -189,6 +175,48 @@ runs:
       with:
         path: .l10n/resume
         key: ${{ steps.drafts.outputs.cache-primary-key }}
+    # create-pull-request passes add-paths in one environment variable, which
+    # Linux caps at 128 KiB, so thousands of paths cannot start the action.
+    # Collect last, after memory packing, and stage each changed path through
+    # its highest ancestor directory whose changes are all routed paths. That
+    # stages the same files, and no other workspace change, in a few pathspecs.
+    - name: Collect translated paths
+      id: translate
+      shell: bash
+      run: |
+        wanted="$(mktemp)"
+        dirty="$(mktemp)"
+        jq -r '.paths[]' .l10n/pending.json > "$wanted"
+        jq -r '.changed[]' .l10n/report.json >> "$wanted"
+        git status --porcelain=v1 -z -uall --no-renames | tr '\0' '\n' | cut -c4- > "$dirty"
+        paths="$(awk '
+          function parent(path,   at) {
+            at = match(path, /\/[^\/]*$/)
+            return at ? substr(path, 1, at - 1) : ""
+          }
+          FNR == NR { wanted[$0] = 1; next }
+          { dirty[$0] = 1 }
+          !($0 in wanted) { for (dir = parent($0); dir != ""; dir = parent(dir)) blocked[dir] = 1 }
+          END {
+            for (path in dirty) {
+              if (!(path in wanted)) continue
+              top = path
+              for (dir = parent(path); dir != "" && !(dir in blocked); dir = parent(dir)) top = dir
+              print top
+            }
+          }
+        ' "$wanted" "$dirty" | LC_ALL=C sort -u)"
+        rm -f "$wanted" "$dirty"
+        # Keep this input nonempty on a no-op: an empty add-paths stages everything.
+        paths+="${paths:+$'\n'}.10n/**/*.lock"
+        bytes="$(printf %s "$paths" | wc -c)"
+        if (( bytes > 65536 )); then
+          echo "::error::$bytes bytes of translated pathspecs exceed create-pull-request's input limit"
+          exit 1
+        fi
+        # Use a random delimiter because these paths come from repository config.
+        delimiter="L10N_PATHS_$(openssl rand -hex 16)"
+        printf 'paths<<%s\n%s\n%s\n' "$delimiter" "$paths" "$delimiter" >> "$GITHUB_OUTPUT"
     # Always run: create-pull-request also closes an obsolete PR when the tree matches main.
     - name: Create or update translation pull request
       id: pr

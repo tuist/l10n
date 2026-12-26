@@ -593,13 +593,67 @@ class RecoveryTest(unittest.TestCase):
                              env=dict(env, GITHUB_OUTPUT=str(output)))
                 lines = output.read_text().splitlines()
                 self.assertEqual(lines[-1], lines[0].removeprefix("paths<<"))
-                expected = {".10n/**/*.lock", "retired.txt" if mode == "retired" else "pending.txt"}
-                if mode == "translated":
-                    expected.update({"de.txt", ".10n/source.txt/de.lock"})
-                else:
+                self.assertIn(".10n/**/*.lock", lines[1:-1])
+                if mode != "translated":
                     self.assertEqual(len(self.calls), before)
-                self.assertEqual(set(lines[1:-1]), expected)
+                # Only routed changes are staged: the earlier output stays unstaged once
+                # it is no longer reported, while the lock glob always applies.
+                self.command(checkout, "git", "add", "--", *lines[1:-1])
+                staged = self.command(checkout, "git", "diff", "--cached", "--name-only").stdout.split()
+                expected = {".10n/source.txt/de.lock"} | ({"de.txt"} if mode == "translated" else set())
+                self.assertEqual(set(staged), expected)
+                self.command(checkout, "git", "reset", "--quiet")
                 output.unlink()
+
+    def test_action_collects_thousands_of_paths_in_few_exact_pathspecs(self):
+        # Tuist's run 51980519771 changed about 4,800 outputs and locks, and
+        # create-pull-request could not start with them in one 470 KB input.
+        checkout = self.fresh_checkout()
+        locales = [f"l{index:02}" for index in range(40)]
+        names = [f"catalog_{index:03}.po" for index in range(60)]
+        wanted = [f"server/priv/gettext/{locale}/LC_MESSAGES/{name}" for locale in locales for name in names]
+        wanted += [f".10n/server/priv/gettext/{name}/{locale}.lock" for locale in locales for name in names]
+        # A deleted tracked output is also a routed change.
+        self.write("docs/ja/guide.md", "old\n")
+        self.write("docs/ja/notes.md", "kept\n")
+        self.git("add", "docs")
+        self.commit("add docs outputs")
+        self.git("push", "--quiet", "origin", "main")
+        shutil.rmtree(checkout)
+        checkout = self.fresh_checkout()
+        (checkout / "docs/ja/guide.md").unlink()
+        wanted.append("docs/ja/guide.md")
+        for path in wanted:
+            if path.startswith("docs/"):
+                continue
+            target = checkout / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("translated\n")
+        # Unrelated changes beside, above and inside routed directories stay out.
+        unrelated = ["server/priv/gettext/l07/LC_MESSAGES/scratch.txt", "server/priv/gettext/default.pot",
+                     "server/lib/app.ex", "docs/ja/notes.md", "unrelated.txt"]
+        for path in unrelated:
+            target = checkout / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("not a translation\n")
+        (checkout / ".l10n").mkdir()
+        (checkout / ".l10n/pending.json").write_text(json.dumps({"retired_all": False, "paths": wanted[:100] + ["missing.po"]}))
+        (checkout / ".l10n/report.json").write_text(json.dumps({"changed": wanted[100:]}))
+        output = self.root / "large-output"
+        self.command(checkout, "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                     self.action_step("Collect translated paths"), env=dict(self.env, GITHUB_OUTPUT=str(output)))
+        lines = output.read_text().splitlines()
+        self.assertEqual(lines[-1], lines[0].removeprefix("paths<<"))
+        pathspecs = lines[1:-1]
+        self.assertGreater(len("\n".join(wanted)), 128 * 1024)
+        self.assertLess(len("\n".join(pathspecs).encode()), 8 * 1024)
+        self.assertIn(".10n", pathspecs)
+        self.assertIn("server/priv/gettext/l00", pathspecs)
+        self.assertIn("server/priv/gettext/l07/LC_MESSAGES/catalog_000.po", pathspecs)
+        self.assertIn("docs/ja/guide.md", pathspecs)
+        self.command(checkout, "git", "add", "--", *pathspecs)
+        staged = self.command(checkout, "git", "diff", "--cached", "--name-only", "--no-renames").stdout.splitlines()
+        self.assertEqual(sorted(staged), sorted(wanted))
 
     def test_cancelled_file_resumes_drafts_on_a_fresh_runner(self):
         source = [f"Hello {index}" for index in range(40)] + ["Wait for cancellation"]
