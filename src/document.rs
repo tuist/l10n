@@ -1052,8 +1052,10 @@ fn po_entry_id(entry: &rspolib::POEntry) -> (&Option<String>, &str) {
 /// unchanged so the entry count check still rejects it. Models also retype a
 /// no-break or other Unicode space in the source keys as a plain space; those
 /// keys are echoed, never written, so restore the source's exact keys when
-/// they differ only in which whitespace character they use. Returns whether
-/// the catalog changed.
+/// they differ only in which whitespace character they use. References and
+/// comments are source metadata the writer never takes from a reply, and
+/// models drop or rewrap long `#:` lists, so restore them on that entry too.
+/// Returns whether the catalog changed.
 fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
     let Ok(source) = parse_po(source) else {
         return false;
@@ -1079,11 +1081,17 @@ fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
         if key(entry) == key(wanted)
             && (entry.msgctxt != wanted.msgctxt
                 || entry.msgid != wanted.msgid
-                || entry.msgid_plural != wanted.msgid_plural)
+                || entry.msgid_plural != wanted.msgid_plural
+                || entry.occurrences != wanted.occurrences
+                || entry.comment != wanted.comment
+                || entry.tcomment != wanted.tcomment)
         {
             entry.msgctxt = wanted.msgctxt.clone();
             entry.msgid = wanted.msgid.clone();
             entry.msgid_plural = wanted.msgid_plural.clone();
+            entry.occurrences = wanted.occurrences.clone();
+            entry.comment = wanted.comment.clone();
+            entry.tcomment = wanted.tcomment.clone();
             restored = true;
         }
     }

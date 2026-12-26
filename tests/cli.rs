@@ -2929,9 +2929,6 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
         "msgid_plural",
         "plural-token",
         "plural-count",
-        "comment",
-        "tcomment",
-        "occurrences",
         "entry-count",
         "fuzzy",
     ] {
@@ -2952,9 +2949,6 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
                     "plural-count" if entry.msgid_plural.is_some() => {
                         entry.msgstr_plural.pop();
                     }
-                    "comment" => entry.comment = Some("diagnostic-private-value".into()),
-                    "tcomment" => entry.tcomment = Some("diagnostic-private-value".into()),
-                    "occurrences" => entry.occurrences.clear(),
                     "entry-count" => catalog.entries.clear(),
                     "fuzzy" => entry.flags.push("fuzzy".into()),
                     _ => {}
@@ -2968,7 +2962,7 @@ fn gettext_large_catalogs_bound_cold_and_incremental_units_and_roll_back_invalid
         let stderr = String::from_utf8_lossy(&rejected.stderr);
         let field = match corruption {
             "context" => Some("msgctxt"),
-            "msgid" | "msgid_plural" | "comment" | "tcomment" | "occurrences" => Some(corruption),
+            "msgid" | "msgid_plural" => Some(corruption),
             _ => None,
         };
         if let Some(field) = field {
@@ -4120,8 +4114,8 @@ msgstr ""
     assert!(legacy_po.contains("mix_build_live.ex:281"));
     assert!(legacy_po.contains("mix_build_live.ex:346"));
 
-    // 6. Strict occurrence validation: dropping references, renaming a file path,
-    // or corrupting a line number to non-numeric garbage is still rejected.
+    // 6. References are source metadata: dropped, renamed or garbled `#:` lines in a
+    // reply are replaced by the source's, never written.
     for corruption in ["drop", "rename", "non_numeric"] {
         let bad_root = TempDir::new().unwrap();
         write(
@@ -4154,18 +4148,12 @@ msgstr ""
                 })
                 .collect()
         });
-        let result = run(bad_root.path(), Some(&bad_provider), &["translate"]);
-        assert!(
-            !result.status.success(),
-            "accepted occurrence corruption {corruption}"
-        );
-        assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("gettext entry 1 field occurrences changed"),
-            "stderr for {corruption}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(!bad_root.path().join("yue_Hant.po").exists());
+        success(run(bad_root.path(), Some(&bad_provider), &["translate"]));
+        let written = fs::read_to_string(bad_root.path().join("yue_Hant.po")).unwrap();
+        let entry = rspolib::pofile(written.as_str()).unwrap().entries[0].clone();
+        let source = rspolib::pofile(pot_shifted.as_str()).unwrap().entries[0].clone();
+        assert_eq!(entry.occurrences, source.occurrences, "{corruption}");
+        assert_eq!(entry.msgstr.as_deref(), Some("翻譯"));
     }
 }
 
@@ -5370,6 +5358,107 @@ fn gettext_units_restore_retyped_source_spaces_and_name_plural_forms_in_feedback
                 assert_eq!(output, existing);
             }
             (true, None) => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn gettext_units_restore_source_references_and_comments() {
+    // Exact Tuist dashboard_tests.pot entry 118 at 06fb655. ar, es and pl
+    // returned its 19 `#:` references changed; the writer never takes them from a reply.
+    let paths = [
+        "components/runs/selective_testing_tab.ex:118",
+        "live/coverage/components.ex:41",
+        "live/coverage_detail_live.html.heex:300",
+        "live/coverage_detail_live.html.heex:427",
+        "live/coverage_detail_live.html.heex:513",
+        "live/coverage_detail_live.html.heex:638",
+        "live/coverage_file_live.html.heex:108",
+        "live/flaky_tests_live.html.heex:347",
+        "live/once_runs_live.ex:823",
+        "live/quarantined_tests_live.html.heex:263",
+        "live/shards_live.html.heex:531",
+        "live/test_case_live.html.heex:944",
+        "live/test_cases_live.html.heex:500",
+        "live/test_run_live.html.heex:1216",
+        "live/test_run_live.html.heex:1411",
+        "live/test_run_live.html.heex:1613",
+        "live/test_runs_live.html.heex:443",
+        "live/test_selection/run_tab.ex:452",
+        "live/tests_live.html.heex:12",
+    ];
+    let references = paths
+        .iter()
+        .map(|path| format!("#: lib/tuist_web/{path}\n"))
+        .collect::<String>();
+    let pot = format!(
+        "msgid \"\"\nmsgstr \"\"\n\n{references}#, elixir-autogen, elixir-format\nmsgid \"Search...\"\nmsgstr \"\"\n"
+    );
+    let source = rspolib::pofile(pot.as_str()).unwrap().entries[0].clone();
+    assert_eq!(source.occurrences.len(), 19);
+    // (reply rewrite, error) where None means the source references are written.
+    for (case, error) in [
+        ("drop", None),
+        ("reorder", None),
+        ("retype", None),
+        ("comments", None),
+        ("msgid", Some("gettext entry 1 field msgid changed")),
+        ("msgctxt", Some("gettext entry 1 field msgctxt changed")),
+        ("fuzzy", Some("gettext translation is fuzzy")),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard.pot': 'ar.po'}\ntargets: [ar]\nretries: 0\n---\n",
+        );
+        write(root.path(), "dashboard.pot", &pot);
+        let provider = Provider::new(move |units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    catalog.metadata.insert("Language".into(), "ar".into());
+                    let entry = &mut catalog.entries[0];
+                    entry.msgstr = Some("بحث...".into());
+                    // Every metadata rewrite also drops references, as models did.
+                    entry.occurrences.truncate(14);
+                    match case {
+                        "reorder" => entry.occurrences.reverse(),
+                        "retype" => {
+                            entry.occurrences[3] =
+                                ("lib/tuist_web/live/coverage_detail.heex".into(), "".into())
+                        }
+                        "comments" => {
+                            entry.comment = Some("extracted".into());
+                            entry.tcomment = Some("translator".into());
+                        }
+                        "msgid" => entry.msgid = "Search…".into(),
+                        "msgctxt" => entry.msgctxt = Some("tests".into()),
+                        "fuzzy" => entry.flags.push("fuzzy".into()),
+                        _ => {}
+                    }
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        match error {
+            None => {
+                success(result);
+                let written = fs::read_to_string(root.path().join("ar.po")).unwrap();
+                let entry = rspolib::pofile(written.as_str()).unwrap().entries[0].clone();
+                assert_eq!(entry.occurrences, source.occurrences, "{case}");
+                assert_eq!(entry.comment, source.comment, "{case}");
+                assert_eq!(entry.tcomment, source.tcomment, "{case}");
+                assert_eq!(entry.msgstr.as_deref(), Some("بحث..."));
+            }
+            Some(error) => {
+                assert!(!result.status.success(), "accepted {case}");
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(stderr.contains(error), "{case}: {stderr}");
+                assert!(!root.path().join("ar.po").exists());
+            }
         }
     }
 }
