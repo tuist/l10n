@@ -413,10 +413,13 @@ impl Document {
     }
 
     fn pinned_po(&self, index: usize, output: &str) -> String {
-        // Unparseable output stays as is and fails validation.
+        // Unparseable or empty output stays as is and fails validation.
         let Ok(mut catalog) = parse_po(output) else {
             return output.to_owned();
         };
+        if output.trim().is_empty() {
+            return output.to_owned();
+        }
         let selected = po_select_source_entry(&self.units[index], &mut catalog);
         if !selected && self.po_header.is_empty() && self.po_default_plural_forms.is_none() {
             return output.to_owned();
@@ -1162,14 +1165,61 @@ fn po_occurrence_paths(occurrences: &[(String, String)]) -> Option<Vec<&str>> {
     Some(paths)
 }
 
+/// Name what an unparseable reply starts with when its first line is not PO,
+/// from that line's leading characters only, never its text.
+fn po_reply_start(output: &str) -> Option<&'static str> {
+    let line = output
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let keyword = line.split_whitespace().next().unwrap_or_default();
+    if line.starts_with(['#', '"'])
+        || ["msgctxt", "msgid", "msgid_plural", "msgstr"].contains(&keyword)
+        || keyword.starts_with("msgstr[")
+    {
+        return None;
+    }
+    Some(if line.starts_with("```") || line.starts_with("~~~") {
+        "a Markdown code fence"
+    } else if line.starts_with(['{', '[']) {
+        "JSON"
+    } else if line.starts_with('<') {
+        "an XML or HTML tag"
+    } else if line.starts_with(char::is_alphabetic) {
+        "prose or a label"
+    } else {
+        "text that is not PO syntax"
+    })
+}
+
 fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<()> {
     let source = parse_po(source)?;
-    let target = parse_po(output).context("invalid translated PO catalog")?;
     let original = source
         .entries
         .iter()
         .filter(|e| !e.obsolete)
         .collect::<Vec<_>>();
+    // Hashes and unit numbers mean nothing to the model; name the source msgid
+    // so a retry can find the input it got wrong.
+    let input = match original.as_slice() {
+        [entry] => format!("the reply for the input with msgid {:?}", entry.msgid),
+        _ => "the reply".to_owned(),
+    };
+    let target = match parse_po(output) {
+        Ok(target) => target,
+        Err(error) => {
+            let error = error.context("invalid translated PO catalog");
+            let Some(start) = po_reply_start(output) else {
+                return Err(error);
+            };
+            let summary = format!("{error:#}; the reply starts with {start}");
+            let feedback = format!(
+                "{input} was not PO text: it starts with {start}; return the catalog itself, beginning with its # comments or msgid \"\" header, with no code fence, JSON or commentary around it"
+            );
+            return Err(ModelFeedback { summary, feedback }.into());
+        }
+    };
     let translated = target
         .entries
         .iter()
@@ -1192,17 +1242,16 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
             translated.len(),
             hashes.join(",")
         );
-        // Hashes and unit numbers mean nothing to the model; name the source
-        // msgid so a retry can find the input it dropped or duplicated.
-        let feedback = match (original.as_slice(), translated.len()) {
-            ([entry], 0) => format!(
-                "the reply for the input with msgid {:?} had only the catalog header and no message entry; return that input's complete catalog: its header followed by the entry with the same msgctxt and msgid and a translated msgstr",
-                entry.msgid
-            ),
-            ([entry], _) => format!(
-                "the reply for the input with msgid {:?} had {} message entries; return exactly that one entry with its header",
-                entry.msgid,
-                translated.len()
+        let complete = "return that input's complete catalog: its header followed by the entry with the same msgctxt and msgid and a translated msgstr";
+        let feedback = match (original.len(), translated.len()) {
+            (1, 0) if output.trim().is_empty() => {
+                format!("{input} was an empty string; {complete}")
+            }
+            (1, 0) => {
+                format!("{input} had only the catalog header and no message entry; {complete}")
+            }
+            (1, count) => format!(
+                "{input} had {count} message entries; return exactly that one entry with its header"
             ),
             _ => summary.clone(),
         };

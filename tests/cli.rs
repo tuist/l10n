@@ -5502,3 +5502,94 @@ fn gettext_units_restore_source_references_and_comments() {
         }
     }
 }
+
+#[test]
+fn gettext_non_po_replies_name_how_they_start_without_their_text() {
+    // Tuist's dashboard_tests.po replies at 06fb655 and 2abdcdf failed with
+    // "Syntax error found at line 1 (index 0)" (pl 118, tr 271, yue_Hant 514,
+    // ko 569, pt 45, ru 99), and yue_Hant unit 1 came back as 0 bytes.
+    let pot = "msgid \"\"\nmsgstr \"\"\n\n#: lib/tuist_web/live/test_run_live.html.heex:456\n#, elixir-autogen, elixir-format\nmsgid \"%{duration}s\"\nmsgstr \"\"\n";
+    let catalog = "msgid \"\"\nmsgstr \"Language: tr\\n\"\n\n#: lib/tuist_web/live/test_run_live.html.heex:456\n#, elixir-autogen, elixir-format\nmsgid \"%{duration}s\"\nmsgstr \"%{duration} sn-private\"\n";
+    // (first reply, log detail, retry feedback detail); a retry returns `catalog`.
+    for (reply, log, feedback) in [
+        (
+            format!("```po\n{catalog}```\n"),
+            "Syntax error found at line 1 (index 0); the reply starts with a Markdown code fence",
+            "was not PO text: it starts with a Markdown code fence; return the catalog itself",
+        ),
+        (
+            format!("{{\"po\": {catalog:?}}}"),
+            "the reply starts with JSON",
+            "it starts with JSON",
+        ),
+        (
+            format!("Here is the sn-private catalog:\n{catalog}"),
+            "the reply starts with prose or a label",
+            "it starts with prose or a label",
+        ),
+        (
+            format!("<po>\n{catalog}</po>\n"),
+            "the reply starts with an XML or HTML tag",
+            "it starts with an XML or HTML tag",
+        ),
+        (
+            String::new(),
+            "expected 1, got 0",
+            "was an empty string; return that input's complete catalog",
+        ),
+        // A PO keyword with no value is a syntax error, but no other format.
+        (
+            "msgid\n".to_owned(),
+            "Syntax error found at line 1 (index 0)",
+            "invalid translated PO catalog",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            "---\nsources: {'dashboard_tests.pot': 'tr.po'}\ntargets: [tr]\nretries: 1\n---\n",
+        );
+        write(root.path(), "dashboard_tests.pot", pot);
+        let first = reply.clone();
+        let provider = Provider::new(move |units, call| {
+            units
+                .iter()
+                .map(|_| {
+                    if call == 0 {
+                        first.clone()
+                    } else {
+                        catalog.to_owned()
+                    }
+                })
+                .collect()
+        });
+        let result = run(root.path(), Some(&provider), &["translate"]);
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        success(result);
+        let requests = provider.requests.lock().unwrap();
+        let sent = requests[1]["messages"][2]["content"].as_str().unwrap();
+        assert!(sent.contains("invalid translation unit 1: "), "{sent}");
+        assert!(sent.contains(feedback), "{reply:?}: {sent}");
+        if !reply.starts_with("msgid") {
+            assert!(
+                sent.contains("the reply for the input with msgid \"%{duration}s\""),
+                "{sent}"
+            );
+        }
+        let retry = stderr.lines().find(|l| l.starts_with("Retrying")).unwrap();
+        assert!(retry.contains(log), "{reply:?}: {retry}");
+        assert!(
+            !retry.contains("private") && !retry.contains("%{duration}"),
+            "{retry}"
+        );
+        if reply.starts_with("msgid") {
+            assert!(!retry.contains("the reply starts with"), "{retry}");
+        }
+        let written = fs::read_to_string(root.path().join("tr.po")).unwrap();
+        assert!(
+            written.contains("msgstr \"%{duration} sn-private\""),
+            "{written}"
+        );
+    }
+}
