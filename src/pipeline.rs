@@ -309,7 +309,9 @@ pub fn translate(
                                             .then(|| crate::document::po_zero_entry_shape(&text))
                                             .flatten();
                                         invalid.get_or_insert(match shape {
-                                            Some(shape) => anyhow::anyhow!("{error:#}; {shape}"),
+                                            Some(shape) => {
+                                                crate::document::with_log_note(error, &shape)
+                                            }
                                             None => error,
                                         });
                                     }

@@ -5185,6 +5185,46 @@ msgstr ""
             }
         }
     }
+    // Tuist's ru, pt and pl dashboard_tests.po replies at 06fb655 were exactly the
+    // unit's header. The retry names the dropped msgid; the log keeps the hash.
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'dashboard_cache.pot': 'zh_Hans.po'}\ntargets: [zh_Hans]\nretries: 1\n---\n",
+    );
+    write(root.path(), "dashboard_cache.pot", pot);
+    let provider = Provider::new(move |units, call| {
+        units
+            .iter()
+            .map(|unit| {
+                let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                if call == 0 && catalog.entries[0].msgid == "Reason" {
+                    return header.to_owned();
+                }
+                catalog.metadata.insert("Language".into(), "zh_Hans".into());
+                let entry = &mut catalog.entries[0];
+                entry.msgstr = Some(format!("译 {}", entry.msgid));
+                catalog.to_string()
+            })
+            .collect()
+    });
+    let result = run(root.path(), Some(&provider), &["translate"]);
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    success(result);
+    let requests = provider.requests.lock().unwrap();
+    let feedback = requests[1]["messages"][2]["content"].as_str().unwrap();
+    assert!(
+        feedback.contains("invalid translation unit 3: the reply for the input with msgid \"Reason\" had only the catalog header and no message entry"),
+        "{feedback}"
+    );
+    assert!(!feedback.contains("response shape"), "{feedback}");
+    let retry = stderr.lines().find(|l| l.starts_with("Retrying")).unwrap();
+    assert!(
+        retry.contains("expected 1, got 0") && retry.contains("response shape: "),
+        "{retry}"
+    );
+    assert!(!retry.contains("Reason"), "{retry}");
 }
 
 #[test]

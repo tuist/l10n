@@ -1176,7 +1176,7 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
         .filter(|e| !e.obsolete)
         .collect::<Vec<_>>();
     // Diagnose with counts and source msgid hashes only, never translated text.
-    ensure!(original.len() == translated.len(), {
+    if original.len() != translated.len() {
         let hashes = original
             .iter()
             .take(3)
@@ -1186,13 +1186,28 @@ fn validate_po(source: &str, output: &str, strict_occurrences: bool) -> Result<(
             .iter()
             .filter(|t| original.iter().any(|o| po_entry_id(o) == po_entry_id(t)))
             .count();
-        format!(
+        let summary = format!(
             "gettext active entry count changed: expected {}, got {} ({matching} matching source msgctxt/msgid; source msgid blake3 {})",
             original.len(),
             translated.len(),
             hashes.join(",")
-        )
-    });
+        );
+        // Hashes and unit numbers mean nothing to the model; name the source
+        // msgid so a retry can find the input it dropped or duplicated.
+        let feedback = match (original.as_slice(), translated.len()) {
+            ([entry], 0) => format!(
+                "the reply for the input with msgid {:?} had only the catalog header and no message entry; return that input's complete catalog: its header followed by the entry with the same msgctxt and msgid and a translated msgstr",
+                entry.msgid
+            ),
+            ([entry], _) => format!(
+                "the reply for the input with msgid {:?} had {} message entries; return exactly that one entry with its header",
+                entry.msgid,
+                translated.len()
+            ),
+            _ => summary.clone(),
+        };
+        return Err(ModelFeedback { summary, feedback }.into());
+    }
     for (index, (source, target)) in original.iter().zip(&translated).enumerate() {
         let occurrences = source.occurrences == target.occurrences
             || (!strict_occurrences
@@ -1773,39 +1788,48 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
             named.join(", ")
         ));
     }
-    Err(TokenMismatch {
+    Err(ModelFeedback {
         summary: format!("{hint}; copy source tokens exactly"),
         feedback: format!("{feedback}; copy source tokens exactly"),
     }
     .into())
 }
 
-/// A protected-token mismatch. Errors and logs show `summary`, which only
-/// counts tokens the model invented; retry feedback goes back to the model
-/// that wrote them and also names them.
+/// A validation failure with model-only detail. Errors and logs show
+/// `summary`, which counts invented tokens and hashes source msgids; retry
+/// feedback goes back to the model and also names them.
 #[derive(Debug)]
-struct TokenMismatch {
+struct ModelFeedback {
     summary: String,
     feedback: String,
 }
 
-impl std::fmt::Display for TokenMismatch {
+impl std::fmt::Display for ModelFeedback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.summary)
     }
 }
 
-impl std::error::Error for TokenMismatch {}
+impl std::error::Error for ModelFeedback {}
 
-/// The error as `{:#}` shows it, with token mismatches in their model-only form.
+/// The error as `{:#}` shows it, with mismatches in their model-only form.
 pub fn retry_feedback(error: &anyhow::Error) -> String {
     error
         .chain()
         .map(|cause| {
             cause
-                .downcast_ref::<TokenMismatch>()
+                .downcast_ref::<ModelFeedback>()
                 .map_or_else(|| cause.to_string(), |mismatch| mismatch.feedback.clone())
         })
         .collect::<Vec<_>>()
         .join(": ")
+}
+
+/// Append a log-only note, such as a reply's shape, keeping retry feedback.
+pub fn with_log_note(error: anyhow::Error, note: &str) -> anyhow::Error {
+    ModelFeedback {
+        summary: format!("{error:#}; {note}"),
+        feedback: retry_feedback(&error),
+    }
+    .into()
 }
