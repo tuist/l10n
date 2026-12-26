@@ -260,7 +260,16 @@ runs:
         export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'
         export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
         export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-        mapfile -t paths <<< "$L10N_PATHS"
+        # A read loop, not mapfile: macOS still ships bash 3.2.
+        paths=()
+        while IFS= read -r path; do
+          if [[ -n "$path" ]]; then paths+=("$path"); fi
+        done <<< "$L10N_PATHS"
+        # Without pathspecs, git add -A would stage the whole workspace.
+        if (( ${#paths[@]} == 0 )); then
+          echo "::error::No translated paths were collected"
+          exit 1
+        fi
         git add -A -- "${paths[@]}"
         if git diff --cached --quiet; then
           echo "Translations are up to date; nothing to push"
