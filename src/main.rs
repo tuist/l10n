@@ -51,6 +51,9 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
+    /// Print a fresh GitHub App installation token for a push l10n does not
+    /// make itself, such as the pull request branch
+    AppToken,
     /// Translate changed content (publishes checkpoints only when explicitly configured)
     Translate {
         #[arg(long)]
@@ -122,6 +125,7 @@ fn run() -> Result<()> {
             let status = git::command(&root)?.args(&args).status()?;
             std::process::exit(status.code().unwrap_or(1));
         }
+        Command::AppToken => println!("{}", github_app::app_token()?),
         Command::Translate {
             locale,
             cache,

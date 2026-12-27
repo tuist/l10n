@@ -29,7 +29,7 @@ inputs:
     description: Commit translations to the checked-out branch instead of opening a pull request; the checkout's credentials, or the GitHub App, must be allowed to push to it
     default: 'false'
   github-app-client-id:
-    description: Client ID of a GitHub App that pushes checkpoints and, with push, translations; l10n mints a fresh installation token before each push
+    description: Client ID of a GitHub App that pushes checkpoints and translations, to the branch with push or to the PR branch without it; l10n mints a fresh installation token before each push
     default: ''
   github-app-private-key:
     description: Private key of that GitHub App
@@ -235,6 +235,21 @@ runs:
         # Use a random delimiter because these paths come from repository config.
         delimiter="L10N_PATHS_$(openssl rand -hex 16)"
         printf 'paths<<%s\n%s\n%s\n' "$delimiter" "$paths" "$delimiter" >> "$GITHUB_OUTPUT"
+    # With an App, it pushes the PR branch too, so the branch can be limited to
+    # the App like the checkpoint branch. The PR itself still comes from
+    # `token`, since the App holds only contents permission. Minted here, as
+    # the token must outlive only the next step.
+    - name: Mint pull request branch token
+      id: branch-token
+      if: ${{ inputs.push != 'true' && inputs.github-app-client-id != '' }}
+      shell: bash
+      env:
+        L10N_GITHUB_APP_CLIENT_ID: ${{ inputs.github-app-client-id }}
+        L10N_GITHUB_APP_PRIVATE_KEY: ${{ inputs.github-app-private-key }}
+      run: |
+        token=$(l10n app-token)
+        echo "::add-mask::$token"
+        echo "token=$token" >> "$GITHUB_OUTPUT"
     # In pull-request mode this always runs: create-pull-request also closes an
     # obsolete PR when the tree matches main.
     - name: Create or update translation pull request
@@ -243,6 +258,7 @@ runs:
       uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
       with:
         token: ${{ inputs.token }}
+        branch-token: ${{ steps.branch-token.outputs.token || inputs.token }}
         branch: ${{ inputs.branch }}
         delete-branch: true
         add-paths: ${{ steps.translate.outputs.paths }}

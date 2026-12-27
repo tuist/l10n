@@ -725,6 +725,14 @@ class RecoveryTest(unittest.TestCase):
         sent = seen["git"][0]
         self.assertEqual(len(sent), 1, sent)
         self.assertEqual(sent[0], "basic " + base64.b64encode(b"x-access-token:ghs_fixture-installation-token").decode())
+        # The pull request branch push gets the same App token.
+        result = self.command(self.work, "l10n", "app-token", env=env)
+        self.assertEqual(result.stdout, "ghs_fixture-installation-token\n")
+        # Without App credentials there is no fallback to another identity.
+        result = self.command(self.work, "l10n", "app-token", env=dict(self.env, GH_TOKEN="ghp_other"),
+                              check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("ghp_other", result.stdout)
         # Half-configured credentials fail instead of silently pushing as someone else.
         half = dict(self.env, L10N_GITHUB_APP_CLIENT_ID="Iv23fixture")
         result = self.command(self.work, "l10n", "git", "status", env=half, check=False)

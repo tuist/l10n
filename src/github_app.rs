@@ -55,6 +55,18 @@ pub fn token() -> Result<Option<String>> {
     }
 }
 
+/// An App installation token, failing unless App credentials are configured,
+/// so a caller never pushes with another identity by mistake.
+pub fn app_token() -> Result<String> {
+    ensure!(
+        !std::env::var("L10N_GITHUB_APP_CLIENT_ID")
+            .unwrap_or_default()
+            .is_empty(),
+        "set L10N_GITHUB_APP_CLIENT_ID and L10N_GITHUB_APP_PRIVATE_KEY"
+    );
+    token()?.context("set L10N_GITHUB_APP_PRIVATE_KEY")
+}
+
 fn cached(
     cache: &mut Option<Token>,
     now: DateTime<Utc>,
