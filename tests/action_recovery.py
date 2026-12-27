@@ -1,5 +1,6 @@
 """Exercise pending-PR recovery with real Git remotes and the built l10n CLI."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import hashlib
 import json
 import os
@@ -661,6 +662,74 @@ class RecoveryTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("credentials may push", result.stdout)
         self.assertEqual((output, remote("rev-parse", "main")), ("", head))
+
+    def test_git_authenticates_with_a_scoped_github_app_token(self):
+        keys = self.root / "keys"
+        keys.mkdir()
+        self.command(keys, "openssl", "genrsa", "-out", "app.pem", "2048")
+        self.command(keys, "openssl", "rsa", "-in", "app.pem", "-pubout", "-out", "public.pem")
+        seen = {}
+
+        class GitHub(BaseHTTPRequestHandler):
+            def reply(self, status, body=None):
+                self.send_response(status)
+                self.end_headers()
+                if body is not None:
+                    self.wfile.write(json.dumps(body).encode())
+
+            def verify_jwt(self):
+                header, claims, signature = self.headers["Authorization"].removeprefix("Bearer ").split(".")
+                pad = lambda part: part + "=" * (-len(part) % 4)
+                (keys / "message").write_text(f"{header}.{claims}")
+                (keys / "signature").write_bytes(base64.urlsafe_b64decode(pad(signature)))
+                verified = subprocess.run(["openssl", "dgst", "-sha256", "-verify", "public.pem",
+                                           "-signature", "signature", "message"], cwd=keys, capture_output=True)
+                seen.setdefault("jwt", []).append(
+                    (verified.returncode, json.loads(base64.urlsafe_b64decode(pad(claims)))["iss"]))
+
+            def do_GET(self):
+                if self.path == "/repos/fixture/repository/installation":
+                    self.verify_jwt()
+                    return self.reply(200, {"id": 7})
+                seen.setdefault("git", []).append(self.headers.get_all("Authorization"))
+                self.reply(404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path != "/app/installations/7/access_tokens":
+                    return self.reply(404)
+                self.verify_jwt()
+                seen["scope"] = body
+                self.reply(201, {"token": "ghs_fixture-installation-token", "expires_at": "2099-01-01T00:00:00Z"})
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        env = dict(self.env, GITHUB_API_URL=origin, GITHUB_SERVER_URL=origin,
+                   L10N_GITHUB_APP_CLIENT_ID="Iv23fixture",
+                   L10N_GITHUB_APP_PRIVATE_KEY=(keys / "app.pem").read_text(),
+                   # A stale checkout header must be replaced, not sent alongside.
+                   GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"http.{origin}/.extraheader",
+                   GIT_CONFIG_VALUE_0="AUTHORIZATION: basic c3RhbGU=")
+        result = self.command(self.work, "l10n", "git", "ls-remote", f"{origin}/fixture/repository.git",
+                              env=env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("ghs_fixture", result.stdout + result.stderr)
+        self.assertEqual(seen["jwt"], [(0, "Iv23fixture"), (0, "Iv23fixture")])
+        self.assertEqual(seen["scope"], {"repositories": ["repository"], "permissions": {"contents": "write"}})
+        sent = seen["git"][0]
+        self.assertEqual(len(sent), 1, sent)
+        self.assertEqual(sent[0], "basic " + base64.b64encode(b"x-access-token:ghs_fixture-installation-token").decode())
+        # Half-configured credentials fail instead of silently pushing as someone else.
+        half = dict(self.env, L10N_GITHUB_APP_CLIENT_ID="Iv23fixture")
+        result = self.command(self.work, "l10n", "git", "status", env=half, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("or neither", result.stderr)
 
     def test_action_collects_thousands_of_paths_in_few_exact_pathspecs(self):
         # Tuist's run 51980519771 changed about 4,800 outputs and locks, and

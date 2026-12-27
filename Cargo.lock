@@ -811,6 +811,7 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "reqwest",
+ "ring",
  "roxmltree",
  "rspolib",
  "serde",

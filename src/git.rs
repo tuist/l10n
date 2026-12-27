@@ -10,30 +10,28 @@ use std::{
 pub fn command(root: &Path) -> Result<Command> {
     let mut command = Command::new("git");
     command.arg("--literal-pathspecs").current_dir(root);
-    if let Ok(token) = std::env::var("GH_TOKEN") {
-        if !token.is_empty() {
-            // Override checkout's header without storing credentials in arguments
-            // or files. Preserve other inherited Git config entries.
-            let count: usize = std::env::var("GIT_CONFIG_COUNT")
-                .unwrap_or_else(|_| "0".into())
-                .parse()
-                .context("invalid Git config count")?;
-            let server =
-                std::env::var("GITHUB_SERVER_URL").unwrap_or_else(|_| "https://github.com".into());
-            let key = format!("http.{server}/.extraheader");
-            command
-                .env("GIT_CONFIG_COUNT", (count + 2).to_string())
-                .env(format!("GIT_CONFIG_KEY_{count}"), &key)
-                .env(format!("GIT_CONFIG_VALUE_{count}"), "")
-                .env(format!("GIT_CONFIG_KEY_{}", count + 1), key)
-                .env(
-                    format!("GIT_CONFIG_VALUE_{}", count + 1),
-                    format!(
-                        "AUTHORIZATION: basic {}",
-                        STANDARD.encode(format!("x-access-token:{token}"))
-                    ),
-                );
-        }
+    if let Some(token) = crate::github_app::token()? {
+        // Override checkout's header without storing credentials in arguments
+        // or files. Preserve other inherited Git config entries.
+        let count: usize = std::env::var("GIT_CONFIG_COUNT")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .context("invalid Git config count")?;
+        let server =
+            std::env::var("GITHUB_SERVER_URL").unwrap_or_else(|_| "https://github.com".into());
+        let key = format!("http.{server}/.extraheader");
+        command
+            .env("GIT_CONFIG_COUNT", (count + 2).to_string())
+            .env(format!("GIT_CONFIG_KEY_{count}"), &key)
+            .env(format!("GIT_CONFIG_VALUE_{count}"), "")
+            .env(format!("GIT_CONFIG_KEY_{}", count + 1), key)
+            .env(
+                format!("GIT_CONFIG_VALUE_{}", count + 1),
+                format!(
+                    "AUTHORIZATION: basic {}",
+                    STANDARD.encode(format!("x-access-token:{token}"))
+                ),
+            );
     }
     Ok(command)
 }

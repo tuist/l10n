@@ -26,8 +26,14 @@ inputs:
     description: Dedicated automation branch; do not edit it manually
     default: l10n/translations
   push:
-    description: Commit translations to the checked-out branch instead of opening a pull request; the checkout's credentials must be allowed to push to it
+    description: Commit translations to the checked-out branch instead of opening a pull request; the checkout's credentials, or the GitHub App, must be allowed to push to it
     default: 'false'
+  github-app-client-id:
+    description: Client ID of a GitHub App that pushes checkpoints and, with push, translations; l10n mints a fresh installation token before each push
+    default: ''
+  github-app-private-key:
+    description: Private key of that GitHub App
+    default: ''
 outputs:
   pull-request-url:
     description: Translation pull request URL
@@ -86,6 +92,8 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
+        L10N_GITHUB_APP_CLIENT_ID: ${{ inputs.github-app-client-id }}
+        L10N_GITHUB_APP_PRIVATE_KEY: ${{ inputs.github-app-private-key }}
       run: |
         # Let runner cancellation terminate the CLI directly rather than leaving
         # a background writer racing with post-cancellation memory packing.
@@ -95,6 +103,8 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
+        L10N_GITHUB_APP_CLIENT_ID: ${{ inputs.github-app-client-id }}
+        L10N_GITHUB_APP_PRIVATE_KEY: ${{ inputs.github-app-private-key }}
       run: |
         exec l10n recover --branch "$L10N_BRANCH"
     - name: Translate changed content
@@ -106,6 +116,8 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         L10N_BRANCH: ${{ inputs.branch }}
         L10N_JOBS: ${{ inputs.jobs }}
+        L10N_GITHUB_APP_CLIENT_ID: ${{ inputs.github-app-client-id }}
+        L10N_GITHUB_APP_PRIVATE_KEY: ${{ inputs.github-app-private-key }}
       run: |
         args=()
         if [[ "$L10N_USE_CACHE" == true ]]; then args+=(--cache); fi
@@ -251,6 +263,8 @@ runs:
       shell: bash
       env:
         L10N_PATHS: ${{ steps.translate.outputs.paths }}
+        L10N_GITHUB_APP_CLIENT_ID: ${{ inputs.github-app-client-id }}
+        L10N_GITHUB_APP_PRIVATE_KEY: ${{ inputs.github-app-private-key }}
       run: |
         branch="$(git symbolic-ref --quiet --short HEAD)" || {
           echo "::error::push needs a branch checkout, not a detached HEAD"
@@ -277,12 +291,13 @@ runs:
         fi
         git -c core.hooksPath=/dev/null commit --quiet -m 'chore(l10n): update translations'
         for attempt in 1 2 3 4 5; do
-          if git push --quiet origin "HEAD:refs/heads/$branch"; then
+          # l10n git authenticates as the App, with a token minted for this push.
+          if l10n git push --quiet origin "HEAD:refs/heads/$branch"; then
             echo "Pushed $(git rev-parse HEAD) to $branch"
             echo "commit-sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git fetch --quiet origin "$branch"
+          l10n git fetch --quiet origin "$branch"
           # Only a moved branch is worth retrying; anything else is permissions or protection.
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
             echo "::error::Could not push translations to $branch; check that the checkout's credentials may push to it"

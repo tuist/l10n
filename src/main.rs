@@ -3,6 +3,7 @@ mod checkpoint;
 mod config;
 mod document;
 mod git;
+mod github_app;
 mod locks;
 mod pipeline;
 mod provider;
@@ -43,6 +44,12 @@ enum Command {
         branch: Option<String>,
         #[command(subcommand)]
         action: CheckpointAction,
+    },
+    /// Run git with l10n's GitHub credentials: a fresh App installation token
+    /// when L10N_GITHUB_APP_CLIENT_ID and L10N_GITHUB_APP_PRIVATE_KEY are set
+    Git {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
     },
     /// Translate changed content (publishes checkpoints only when explicitly configured)
     Translate {
@@ -110,6 +117,10 @@ fn run() -> Result<()> {
                     checkpoint::publish(&root, &branch, &record)?;
                 }
             }
+        }
+        Command::Git { args } => {
+            let status = git::command(&root)?.args(&args).status()?;
+            std::process::exit(status.code().unwrap_or(1));
         }
         Command::Translate {
             locale,
