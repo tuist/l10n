@@ -632,7 +632,8 @@ class RecoveryTest(unittest.TestCase):
             output.unlink(missing_ok=True)
             output.touch()
             result = self.command(checkout, "bash", "-eo", "pipefail", "-c", self.action_step("Push translations"),
-                                  env=dict(self.env, L10N_PATHS=paths, GITHUB_OUTPUT=str(output)), check=False)
+                                  env=dict(self.env, L10N_PATHS=paths, GITHUB_OUTPUT=str(output),
+                                           L10N_COMMIT_AUTHOR="app[bot] <7+app[bot]@users.noreply.github.com>"), check=False)
             return result, output.read_text()
 
         result, output = push()
@@ -642,6 +643,8 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(output, f"commit-sha={head}\n")
         self.assertEqual(remote("rev-parse", "main^"), moved)
         self.assertEqual(remote("log", "-1", "--format=%s", "main"), "chore(l10n): update translations")
+        identity = "app[bot] <7+app[bot]@users.noreply.github.com>"
+        self.assertEqual(remote("log", "-1", "--format=%an <%ae>|%cn <%ce>", "main"), f"{identity}|{identity}")
         self.assertEqual(set(remote("diff", "--name-only", "main^", "main").split()), {"de.txt", ".10n/source.txt/de.lock"})
         self.assertEqual(remote("show", "main:de.txt"), self.source.replace("Hello", "Hallo").strip())
         self.assertIn("L10N.md", self.command(checkout, "git", "status", "--porcelain").stdout)
