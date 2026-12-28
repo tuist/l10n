@@ -1559,6 +1559,9 @@ impl PluralExpression<'_> {
 // after closing punctuation is never swallowed into the URL token.
 const PROTECTED_TOKENS: &str = r"%%|\{\{[^{}\n]+\}\}|%\{[^{}\n]+\}|\{[^\s{}\x22]+\}|%(?:\d+\$)?[-+#0 ]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:ll|l|h)?[@a-zA-Z]|https?://[^\s<>\x22。、「」『』【】〈〉《》〔〕（）［］｛｝，．：；！？«»‘’“”‹›،؛؟۔\p{L}\p{N}]*[\p{L}\p{N}][^\s<>\x22。、「」『』【】〈〉《》〔〕（）［］｛｝，．：；！？«»‘’“”‹›،؛؟۔]*|`+[^`\n]+`+";
 
+// HTML and template component tags, closed or not, and EEx or ERB delimiters.
+const MARKUP: &str = r"<%|<[!/?]?[A-Za-z][^<>]*>?";
+
 fn trim_url_token(mut url: &str) -> &str {
     loop {
         if let Some(trimmed) = url.strip_suffix(['.', ',', ';', ':', '!', '?', '\'']) {
@@ -1662,6 +1665,22 @@ pub fn validate_tokens(source: &str, output: &str) -> Result<()> {
     ensure!(
         source.trim().is_empty() || !output.trim().is_empty(),
         "nonempty source translated to empty text"
+    );
+    // Repositories render translations as HTML or templates, so a translation
+    // may drop or move a tag of its source but never bring its own. Tags with a
+    // scheme are Markdown autolinks, which the URL tokens below cover.
+    let markup = Regex::new(MARKUP)?;
+    let source_markup = markup
+        .find_iter(source)
+        .map(|tag| tag.as_str())
+        .collect::<Vec<_>>();
+    ensure!(
+        markup.find_iter(output).all(|tag| {
+            source_markup.contains(&tag.as_str())
+                || tag.as_str().starts_with("<https://")
+                || tag.as_str().starts_with("<http://")
+        }),
+        "translation added markup or template syntax its source does not have"
     );
     let re = Regex::new(PROTECTED_TOKENS)?;
     let interpolation = Regex::new(r"%\{[^{}\n]+\}$")?;

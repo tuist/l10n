@@ -781,6 +781,45 @@ fn validates_native_catalog_keys_and_gettext_values() {
 }
 
 #[test]
+fn translations_keep_source_markup_but_never_add_their_own() {
+    let po = |value: &str| {
+        format!("msgid \"\"\nmsgstr \"\"\n\"Language: de\\n\"\n\nmsgid \"Hello <strong>%{{name}}</strong>\"\nmsgstr {value:?}\n")
+    };
+    let translate = |extension: &str, source: &str, reply: String| {
+        let root = TempDir::new().unwrap();
+        write(root.path(), "L10N.md", &format!("---\nsources: {{'source.{extension}': 'de.{extension}'}}\ntargets: [de]\nretries: 0\n---\n"));
+        write(root.path(), &format!("source.{extension}"), source);
+        let provider = Provider::new(move |_, _| vec![reply.clone()]);
+        run(root.path(), Some(&provider), &["translate"])
+    };
+    for kept in ["<strong>%{name}</strong>, hallo", "Hallo %{name}"] {
+        success(translate("pot", &po(""), po(kept)));
+    }
+    for added in [
+        "<script src=//cdn.example/x></script>",
+        "<img src=x onerror=alert(1)",
+        "<strong onclick=alert(1)>",
+        "<Module.function name='x'/>",
+        "<%= 6 * 7 %>",
+    ] {
+        for (extension, source, reply) in [
+            (
+                "pot",
+                po(""),
+                po(&format!("Hallo <strong>%{{name}}</strong>{added}")),
+            ),
+            ("md", "Hello there.\n".into(), format!("Hallo. {added}")),
+        ] {
+            let output = translate(extension, &source, reply);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{extension} accepted {added}");
+            assert!(stderr.contains("translation added markup"), "{stderr}");
+            assert!(!stderr.contains(added), "logged untrusted output: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn apple_catalog_entries_translate_incrementally_without_rewriting_comments() {
     let root = TempDir::new().unwrap();
     write(
