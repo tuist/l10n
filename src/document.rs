@@ -379,6 +379,8 @@ impl Document {
     }
 
     /// Use the existing target catalog's valid Language and Plural-Forms for every unit.
+    /// Without a Language there, use the locale in gettext's spelling: units are
+    /// translated separately, so models need not return the same one in each.
     /// When the target header has no usable nplurals (or no target catalog exists yet),
     /// remember the locale's CLDR cardinal Plural-Forms as a fallback for units whose
     /// output omits Plural-Forms or leaves it blank, while keeping present-but-wrong
@@ -389,14 +391,15 @@ impl Document {
         }
         self.po_header.clear();
         self.po_default_plural_forms = None;
+        let mut language = locale.replace('-', "_");
         let mut has_plural_forms = false;
         if let Some(previous) = output.and_then(|text| parse_po(text).ok()) {
-            if let Some(language) = previous
+            if let Some(existing) = previous
                 .metadata
                 .get("Language")
                 .filter(|value| !value.trim().is_empty())
             {
-                self.po_header.push(("Language".into(), language.clone()));
+                language.clone_from(existing);
             }
             if let Some(forms) = previous
                 .metadata
@@ -407,6 +410,7 @@ impl Document {
                 has_plural_forms = true;
             }
         }
+        self.po_header.push(("Language".into(), language));
         if !has_plural_forms {
             self.po_default_plural_forms = default_plural_forms(locale);
         }
@@ -420,10 +424,7 @@ impl Document {
         if output.trim().is_empty() {
             return output.to_owned();
         }
-        let selected = po_select_source_entry(&self.units[index], &mut catalog);
-        if !selected && self.po_header.is_empty() && self.po_default_plural_forms.is_none() {
-            return output.to_owned();
-        }
+        po_select_source_entry(&self.units[index], &mut catalog);
         catalog.metadata.extend(self.po_header.iter().cloned());
         if let Some(forms) = self.po_default_plural_forms {
             if po_has_plural(&catalog)
@@ -542,6 +543,7 @@ impl Document {
                 reuse_header,
             } => {
                 let mut catalog = catalog.as_ref().clone();
+                catalog.metadata.extend(self.po_header.iter().cloned());
                 for (position, translation) in translations.iter().enumerate() {
                     self.validate_unit(position, translation)?;
                     let subset = parse_po(self.pinned_po(position, translation).as_str())?;
@@ -550,10 +552,6 @@ impl Document {
                         catalog.metadata = subset.metadata.clone();
                         catalog.metadata_is_fuzzy = subset.metadata_is_fuzzy;
                     } else {
-                        ensure!(
-                            catalog.metadata.get("Language") == subset.metadata.get("Language"),
-                            "gettext subcatalog headers disagree on Language"
-                        );
                         let current = catalog
                             .metadata
                             .get("Plural-Forms")
@@ -1058,14 +1056,13 @@ fn po_entry_id(entry: &rspolib::POEntry) -> (&Option<String>, &str) {
 /// they differ only in which whitespace character they use. References and
 /// comments are source metadata the writer never takes from a reply, and
 /// models drop or rewrap long `#:` lists, so restore them on that entry too.
-/// Returns whether the catalog changed.
-fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
+fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) {
     let Ok(source) = parse_po(source) else {
-        return false;
+        return;
     };
     let mut active = source.entries.iter().filter(|e| !e.obsolete);
     let (Some(wanted), None) = (active.next(), active.next()) else {
-        return false;
+        return;
     };
     let spaces = |text: &str| -> String {
         text.chars()
@@ -1079,7 +1076,6 @@ fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
             e.msgid_plural.as_deref().map(spaces),
         )
     };
-    let mut restored = false;
     for entry in catalog.entries.iter_mut().filter(|e| !e.obsolete) {
         if key(entry) == key(wanted)
             && (entry.msgctxt != wanted.msgctxt
@@ -1095,18 +1091,16 @@ fn po_select_source_entry(source: &str, catalog: &mut rspolib::POFile) -> bool {
             entry.occurrences = wanted.occurrences.clone();
             entry.comment = wanted.comment.clone();
             entry.tcomment = wanted.tcomment.clone();
-            restored = true;
         }
     }
     let id = po_entry_id(wanted);
     let returned = catalog.entries.iter().filter(|e| !e.obsolete);
     if returned.clone().count() < 2 || returned.filter(|e| po_entry_id(e) == id).count() != 1 {
-        return restored;
+        return;
     }
     catalog
         .entries
         .retain(|e| e.obsolete || po_entry_id(e) == id);
-    true
 }
 
 /// Describe a raw unit response that parses with no active entries, using

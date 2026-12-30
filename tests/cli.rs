@@ -3094,6 +3094,70 @@ fn gettext_empty_and_header_only_catalogs_translate_and_reuse_target_metadata() 
 }
 
 #[test]
+fn gettext_units_agree_on_the_language_when_the_target_has_none() {
+    // Each message is translated alone, so models write the header differently
+    // from one unit to the next. Without a target Language, the locale decides.
+    let pot = "msgid \"\"\nmsgstr \"\"\n\nmsgid \"Hello\"\nmsgstr \"\"\n\nmsgid \"World\"\nmsgstr \"\"\n\nmsgid \"Again\"\nmsgstr \"\"\n";
+    for (locale, existing, expected) in [
+        ("es", None, "es"),
+        ("zh-Hant", None, "zh_Hant"),
+        (
+            "es",
+            Some("msgid \"\"\nmsgstr \"MIME-Version: 1.0\\n\"\n"),
+            "es",
+        ),
+        (
+            "es",
+            Some("msgid \"\"\nmsgstr \"Language: es_ES\\n\"\n"),
+            "es_ES",
+        ),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(
+            root.path(),
+            "L10N.md",
+            &format!("---\nsources: {{'dashboard.pot': 'out.po'}}\ntargets: [{locale}]\nretries: 0\n---\n"),
+        );
+        write(root.path(), "dashboard.pot", pot);
+        if let Some(existing) = existing {
+            write(root.path(), "out.po", existing);
+        }
+        let provider = Provider::new(|units, _| {
+            units
+                .iter()
+                .map(|unit| {
+                    let mut catalog = rspolib::pofile(unit.as_str()).unwrap();
+                    catalog.metadata.clear();
+                    let entry = &mut catalog.entries[0];
+                    let (language, text) = match entry.msgid.as_str() {
+                        "Hello" => (Some("Spanish"), "Hola"),
+                        "World" => (None, "Mundo"),
+                        _ => (Some("es"), "Otra vez"),
+                    };
+                    entry.msgstr = Some(text.into());
+                    if let Some(language) = language {
+                        catalog.metadata.insert("Language".into(), language.into());
+                    }
+                    catalog.to_string()
+                })
+                .collect()
+        });
+        success(run(root.path(), Some(&provider), &["translate"]));
+        let output = fs::read_to_string(root.path().join("out.po")).unwrap();
+        let catalog = rspolib::pofile(output.as_str()).unwrap();
+        assert_eq!(catalog.metadata["Language"], expected);
+        assert_eq!(
+            catalog
+                .entries
+                .iter()
+                .map(|entry| entry.msgstr.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["Hola", "Mundo", "Otra vez"]
+        );
+    }
+}
+
+#[test]
 fn gettext_units_use_target_plural_forms_and_interpolated_percentages() {
     // Exact Tuist dashboard.pot entries whose units never converged: its header
     // has no Plural-Forms, and %{peak}% read as a printf conversion.
