@@ -381,11 +381,9 @@ impl Document {
     /// Use the existing target catalog's valid Language and Plural-Forms for every unit.
     /// Without a Language there, use the locale in gettext's spelling: units are
     /// translated separately, so models need not return the same one in each.
-    /// When the target header has no usable nplurals (or no target catalog exists yet),
-    /// remember the locale's CLDR cardinal Plural-Forms as a fallback for units whose
-    /// output omits Plural-Forms or leaves it blank, while keeping present-but-wrong
-    /// headers strictly validated.
-    pub fn pin_po_header(&mut self, output: Option<&str>, locale: &str) {
+    /// Structured requests need the plural rule before translation. For full PO
+    /// replies the locale rule remains a fallback for a missing or blank header.
+    pub fn pin_po_header(&mut self, output: Option<&str>, locale: &str, structured: bool) {
         if !matches!(self.content, Content::Po { .. }) {
             return;
         }
@@ -413,7 +411,95 @@ impl Document {
         self.po_header.push(("Language".into(), language));
         if !has_plural_forms {
             self.po_default_plural_forms = default_plural_forms(locale);
+            if structured {
+                if let Some(forms) = self.po_default_plural_forms {
+                    self.po_header.push(("Plural-Forms".into(), forms.into()));
+                }
+            }
         }
+    }
+
+    pub fn supports_po_values(&self) -> bool {
+        matches!(&self.content, Content::Po { catalog, .. } if !po_has_plural(catalog)
+            || self.po_header.iter().any(|(key, _)| key == "Plural-Forms"))
+    }
+
+    // Keep complete PO units for validation, drafts and cache reuse. Only the
+    // provider boundary expands an entry into its target-language forms.
+    pub fn translate_po_values(
+        &self,
+        units: &[String],
+        translate: impl FnOnce(&[Value]) -> Result<Vec<String>>,
+    ) -> Result<Vec<String>> {
+        let forms = self
+            .po_header
+            .iter()
+            .find(|(key, _)| key == "Plural-Forms")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        let mut catalogs = units
+            .iter()
+            .map(|unit| parse_po(unit))
+            .collect::<Result<Vec<_>>>()?;
+        let mut inputs = Vec::new();
+        let mut slots = Vec::new();
+        let mut examples = Vec::new();
+        if catalogs.iter().any(po_has_plural) {
+            let count = po_nplurals(forms)
+                .filter(|n| (1..=100).contains(n))
+                .context("invalid target gettext plural count")?;
+            examples = vec![Vec::new(); count];
+            for n in 0..1000 {
+                if let Some(i) = eval_plural_expression(forms, count, n) {
+                    if examples[i].len() < 3 {
+                        examples[i].push(n);
+                    }
+                }
+            }
+        }
+        for catalog in &mut catalogs {
+            catalog.metadata_is_fuzzy = false;
+            catalog.metadata.extend(self.po_header.iter().cloned());
+            for entry in catalog
+                .entries
+                .iter_mut()
+                .filter(|e| !e.obsolete && !e.msgid.is_empty())
+            {
+                entry.flags.retain(|flag| flag != "fuzzy");
+                let mut input = serde_json::json!({"text": entry.msgid, "context": entry.msgctxt, "comment": entry.comment});
+                if let Some(plural) = &entry.msgid_plural {
+                    entry.msgstr = None;
+                    entry.msgstr_plural = vec![String::new(); examples.len()];
+                    slots.extend(&mut entry.msgstr_plural);
+                    for (index, counts) in examples.iter().enumerate() {
+                        input["text"] = Value::String(if counts.as_slice() == [1] {
+                            entry.msgid.clone()
+                        } else {
+                            plural.clone()
+                        });
+                        input["counts"] = serde_json::json!(counts);
+                        input["form"] = index.into();
+                        inputs.push(input.clone());
+                    }
+                } else {
+                    slots.push(entry.msgstr.insert(String::new()));
+                    inputs.push(input);
+                }
+            }
+        }
+        if !inputs.is_empty() {
+            for (slot, value) in slots.into_iter().zip(translate(&inputs)?) {
+                // A legacy catalog reply must not become visible UI text. Leave
+                // its slot empty so validation retries just that entry.
+                if !value
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("msgid \""))
+                {
+                    *slot = value;
+                }
+            }
+        }
+        Ok(catalogs.iter().map(po_string).collect())
     }
 
     fn pinned_po(&self, index: usize, output: &str) -> String {

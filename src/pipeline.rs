@@ -156,7 +156,7 @@ pub fn translate(
         }
         if locks::is_po(&item.source) {
             let existing = current.as_deref().map(std::str::from_utf8).transpose()?;
-            doc.pin_po_header(existing, &item.locale);
+            doc.pin_po_header(existing, &item.locale, provider.structured_output);
         }
         let unit_key = |unit: &String| {
             cache::hash(&(
@@ -291,7 +291,7 @@ pub fn translate(
                         .iter()
                         .map(|i| doc.completion_unit(*i, attempt > 0))
                         .collect::<Result<Vec<_>>>()?;
-                    match provider.translate(item, &units, feedback.as_deref()) {
+                    match provider.translate(item, &doc, &units, feedback.as_deref()) {
                         Ok(output) => {
                             summary.translated_units += output.len();
                             for (index, text) in missing[start..end].iter().zip(output) {

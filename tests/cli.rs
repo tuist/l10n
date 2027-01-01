@@ -52,9 +52,16 @@ impl Provider {
                     {
                         assert_eq!(request.url(), "/chat/completions");
                         let input: Value = serde_json::from_reader(request.as_reader()).unwrap();
-                        let units: Vec<String> =
+                        let units: Vec<Value> =
                             serde_json::from_str(input["messages"][1]["content"].as_str().unwrap())
                                 .unwrap();
+                        let units: Vec<String> = units
+                            .into_iter()
+                            .map(|unit| match unit {
+                                Value::String(text) => text,
+                                record => record["text"].as_str().unwrap().to_owned(),
+                            })
+                            .collect();
                         let index = {
                             let mut requests = captured.lock().unwrap();
                             let index = requests.len();
@@ -3091,6 +3098,87 @@ fn gettext_empty_and_header_only_catalogs_translate_and_reuse_target_metadata() 
         );
         assert_eq!(provider.count(), 1);
     }
+}
+
+#[test]
+fn structured_gettext_translates_values_and_keeps_catalog_structure() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "L10N.md",
+        "---\nsources: {'checks.pot': 'out.po'}\ntargets: [pt]\nretries: 1\n---\n",
+    );
+    write(
+        root.path(),
+        "checks.pot",
+        r#"msgid ""
+msgstr ""
+
+#: checks.ex:548
+#, fuzzy
+msgctxt "CI"
+msgid "Job:"
+msgstr ""
+
+msgid "One check"
+msgid_plural "%{count} checks"
+msgstr[0] ""
+msgstr[1] ""
+"#,
+    );
+    let provider = Provider::new(|_, attempt| {
+        if attempt == 0 {
+            vec![
+                "msgid \"\"\nmsgstr \"Language: pt\\n\"\n".into(),
+                "Uma verificação".into(),
+                "%{count} verificações".into(),
+            ]
+        } else {
+            vec!["Tarefa:".into()]
+        }
+    });
+    success(
+        Command::new(env!("CARGO_BIN_EXE_l10n"))
+            .arg("-C")
+            .arg(root.path())
+            .arg("translate")
+            .env("L10N_API_URL", &provider.url)
+            .env("L10N_API_KEY", "test")
+            .env("L10N_STRUCTURED_OUTPUT", "true")
+            .output()
+            .unwrap(),
+    );
+    let requests = provider.requests.lock().unwrap();
+    let inputs: Value =
+        serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(inputs[0]["text"], "Job:");
+    assert_eq!(inputs[0]["context"], "CI");
+    assert_eq!(inputs[1]["counts"], json!([1]));
+    assert_eq!(inputs[2]["text"], "%{count} checks");
+    assert_eq!(
+        requests[0]["response_format"]["json_schema"]["schema"]["minItems"],
+        3
+    );
+    assert_eq!(
+        requests[1]["response_format"]["json_schema"]["schema"]["maxItems"],
+        1
+    );
+    let out = fs::read_to_string(root.path().join("out.po")).unwrap();
+    assert!(out.contains("#: checks.ex:548"));
+    let catalog = rspolib::pofile(out.as_str()).unwrap();
+    assert_eq!(catalog.metadata["Language"], "pt");
+    assert_eq!(
+        catalog.metadata["Plural-Forms"],
+        "nplurals=2; plural=(n != 1);"
+    );
+    assert_eq!(catalog.entries[0].msgctxt.as_deref(), Some("CI"));
+    assert_eq!(catalog.entries[0].msgid, "Job:");
+    assert!(!catalog.entries[0].fuzzy());
+    assert_eq!(catalog.entries[0].msgstr.as_deref(), Some("Tarefa:"));
+    assert_eq!(
+        catalog.entries[1].msgstr_plural,
+        ["Uma verificação", "%{count} verificações"]
+    );
 }
 
 #[test]

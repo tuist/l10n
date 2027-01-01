@@ -39,6 +39,8 @@ Use `l10n translate --jobs 4` (or `jobs: '4'` in the action) to translate up to 
 
 For providers that support strict JSON-schema array responses, set `L10N_STRUCTURED_OUTPUT=true` to require exactly one result per input unit. This is opt-in; existing translation memory remains reusable and l10n still validates the response.
 
+In structured mode, l10n sends gettext messages with context and asks for one string per target plural form. It builds the catalog locally, keeping message IDs, comments and references from the source. The existing target's plural rule takes precedence over the locale default. If neither is available and the catalog has plurals, l10n requests full PO entries as in unstructured mode.
+
 Commit the translations and `.10n/` locks. l10n skips unchanged inputs and protects manual translation edits. It rejects a translation that adds HTML tags or template syntax its source lacks. Ignore `.l10n/` in Git; it holds the local cache and run report.
 
 ## 🤖 GitHub Actions
